@@ -1,45 +1,39 @@
 # 安全与限制
 
-[English](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations) · [中文首页](https://github.com/iron-water/Chrix/wiki/Home-zh-CN) · [仓库主页](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md) · [下一页 · 常见问题](https://github.com/iron-water/Chrix/wiki/FAQ-zh-CN)
+[English](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations) · [Wiki 首页](https://github.com/iron-water/Chrix/wiki/Home-zh-CN) · [仓库](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md) · [下一页 · 常见问题](https://github.com/iron-water/Chrix/wiki/FAQ-zh-CN)
 
-**`568690b` 面向本机可信开发负载。** Broker 将 Worker 视为需要隔离的组件，使用 Windows 进程边界做纵深防御。当前构建及其完整边界仍待独立安全审查。公网不可信负载和面向第三方的恶意代码托管超出当前支持范围。[项目状态](https://github.com/iron-water/Chrix/blob/main/README.md)
+**`7ee3e8d`（`rc14`/`rc14p`）仅供本机可信开发负载使用。** 系统在 Broker 边界把 Worker 视为不可信组件，以 Windows AppContainer 提供纵深隔离。正式独立安全审查尚未完成，请勿将其用于运行外部不可信恶意代码或多租户生产环境。
 
-## 宿主访问与客体执行
+## 安全边界总览
 
-| 边界 | 当前控制 |
+| 边界 | 当前控制措施 |
 | --- | --- |
-| Worker 进程 | 原生启动器验证零能力、非提权的 AppContainer 令牌，并用 Job 约束进程数、内存和退出回收。Broker 与 Worker 分别持有各自生命周期和显式授予的宿主资源。[Worker 隔离](https://github.com/iron-water/Chrix/blob/main/native/g3/isolated-process.cpp) · [运行时所有权](https://github.com/iron-water/Chrix/blob/main/native/g3/runtime-owner.cpp) |
-| Broker、文件与网络 | 本地控制通道按当前用户和环境实例绑定。Broker 核验宿主目录、读写模式、网络和转发授权。快速开始中的 `restricted --offline` 示例未启用这些访问。[环境策略](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Workspace.cs#L23-L75) · [本地控制](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Control.cs#L10-L43) |
-| 客体内存和翻译代码 | 软件 MMU 检查范围、页权限和代际。在线翻译页遵守 W^X，写入与执行分阶段。C# 通过受检 API 访问客体 RAM，并在托管线程栈上运行。[受检内存](https://github.com/iron-water/Chrix/blob/main/native/g2/managed/Memory.cs) · [DynJIT](https://github.com/iron-water/Chrix/blob/main/tools/aot/aot_dynjit.h) |
-| 虚拟设备 | Worker 验证队列布局、描述符范围和归属。检查点捕获协调所有 vCPU 与活动 DMA 到达静止点。[Virtio](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/Virtio.cs) · [设备和快照状态](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/HotState.cs) |
-| Agent 工具 | MCP 操作受本地 Broker 与指定环境的授权约束。FuFuCode 客体命令路由要求显式启用并进入 Chrix 托管视图。已识别的 Chrix 视图中，非法绑定和越界路径会使请求失败。[MCP 入口](https://github.com/iron-water/Chrix/blob/main/product/Mcp.cs) · [FuFuCode Host](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Host/Chrix.FuFuCode.Host/ChrixHostIntegration.cs) |
-
-`restricted` 界定较少的宿主能力，可显式配置只读共享，并拒绝可写共享或入站端口转发。`trusted` 允许配置范围更广的资源访问。这两个名称描述能力配置，两者当前都用于可信负载。Live 路径另外拒绝宿主目录共享、端口转发及规定外的宿主授权。运行期间的 `revoke` 影响当前实例。停机后可用 `configure` 更新持久授权。[配置规则](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Workspace.cs#L43-L89) · [Live 准入](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Workspace.cs#L111-L136) · [撤权入口](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Program.cs#L217-L220)
-
-<a name="checkpoint-data"></a>
+| **`chrixd` 控制与 Docker 管道** | 拒绝提权会话；显式受保护 DACL（`CurrentUserOnly`）、byte 模式命名管道（`chrix-<SID>`）、`instanceId`/`expectedId` 乐观并发；双 Docker 管道独立且绝不修改 `docker_engine`。 |
+| **Worker 进程** | 零能力 Windows AppContainer + Job 对象限额，与 `chrixd` 和 Broker 生命周期分离。 |
+| **托管代码与客体内存** | `AllowUnsafeBlocks=false`（C# 禁止用 `unsafe` 指针直访客体内存）；托管代码仅在正常托管线程栈运行（内核不直接回调 C#）；DynJIT 严格遵循 W^X。 |
+| **共享、端口与授权** | 默认关闭显式授权；`restricted --offline` 零共享、零网络、零转发。9P 重验卷序列号 + 128 位文件 ID 并阻断越界符号链接；禁用通配监听（`0.0.0.0`/`*`），非回环或特权端口需显式 opt-in。 |
+| **密钥与出站代理** | `SecretVault` 用 Windows DPAPI（CurrentUser + 显式 ACL）加密落盘；`SecretEgressProxy` 仅在 Broker 内存持密，对持密钥规则选择性终止 TLS，抗 SSRF/链路本地/DNS 重绑定，禁用自动重定向。 |
+| **内核微隔离** | Landlock v11、BPF syscall 验证器（无 BPF JIT）、修复后的 x86-64 `seccomp` ABI、三层开关受控 `io_uring`（拒收 `SQPOLL`/`NO_MMAP`/`IOPOLL`/`ZCRX`），以及 `CHRXACT1` 将客体→宿主 `vsock 4040` 限定到初始命名空间 `CAP_SYS_ADMIN`。 |
+| **显示、声音与算力桥** | 默认关闭并按运行代授权（`vsock 4044`、`4046`、`4047`、`4043`）；Wayland 仅做受检分片像素复制（不映射整段 RAM）；剪贴板仅限授权 UTF-8 文本；`Chrix.Ui` 向扩展恒传 `audio = null`。 |
+| **事件与任务预算** | 内核事件默认关闭并在入队前脱敏；任务预算执行 cgroup v2 `freeze`/`kill`，并拒绝不可可靠归属的块/网卡任务预算（`-32003`）。 |
+| **行为审计沙盒** | 离线零网只读沙盒（[`AuditSandbox.cs`](https://github.com/iron-water/Chrix/blob/main/product/AuditSandbox.cs)），当前仅在本地可信合成样本验证，面向外部不可信输入待正式安全签署。 |
 
 ## 检查点数据
 
-Live 检查点保存客体 RAM、可写内核状态、设备状态和覆盖盘。这些文件可能包含会话凭据、应用数据或其他私密信息，应保存在可信的本地账户范围内，诊断副本也按同样的敏感性处理。Windows DPAPI 保护的是绑定当前用户的元数据摘要。RAM 和磁盘等状态文件按各自的长度、SHA-256 与身份校验，应按可能包含明文数据处理。[检查点存储与校验](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/HotMachineStore.cs#L14-L70)
+热检查点包含客体 RAM、可写内核状态与磁盘 overlay，可能含有敏感数据。元数据 JSON 由绑定当前用户的 Windows DPAPI 封印（校验归属与完整性，**不加密**原始 RAM/内核/磁盘 bank）；打开时逐一校验字节长度与 SHA-256 及匹配架构/运行包。请仅保存在受信任的本地账户目录中，不要外传诊断转储。
 
-恢复要求源环境身份一致，根镜像、initramfs、内核、shim、vCPU 和内存拓扑均匹配。新 Worker 为子环境建立独立的受限资源绑定。旧 Fiber 栈、句柄、CLR 对象和进程内 JIT 状态都在恢复边界之外，已建立的 TCP 流在子机上重置。恢复前校验文件长度、摘要、格式及链接属性。校验失败会中止启动并清理该次子环境。[恢复准备](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/HotMachineStore.cs#L139-L160) · [子环境准入](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Branching.cs#L1092-L1122) · [活机器](https://github.com/iron-water/Chrix/wiki/Live-Machine-zh-CN#what-resumes)
+## 开放关口
 
-<a name="open-gates"></a>
-
-## 未完成门禁
-
-| 门禁 | 剩余验收 |
+| 关口 / 发现项 | 状态 |
 | --- | --- |
-| **G5 性能签署** | 使用固定夹具、可重复的冷热条件、同口径配对测量和正确性检查，完成全场景矩阵。当前实测覆盖部分场景。 |
-| **干净 Windows 机器验收** | 在无虚拟化支持或关闭虚拟化的干净 Windows x64 机器上，以普通用户验证离线启动、执行、关机和清理。 |
-| **独立安全审查** | 功能与性能收口后，独立审查确切的运行包和策略。范围包含 Broker 授权、进程隔离、代码翻译、设备并发、文件与网络授权及畸形状态处理。 |
-| **依赖、许可与再分发审查** | 对确切二进制、客体发行版、运行时、第三方依赖、声明与对应源码完成复核，再确定公开分发范围。 |
-| **ARM64 live restore** | ARM64 客体继续使用冷盘流程。原生 live 检查点恢复当前只适用于 amd64。 |
+| **Docker Desktop 实机共存（G5）** | **开放。** 测试宿主无 Docker Desktop 进程、服务、管道或 `desktop-linux` context；复验见 `tests/oci/amd64/integration.py --smoke --require-desktop`。 |
+| **`rc14p` 首次整机回放 RAM 差异（G8）** | **开放。** `rc14p-whole` 首次回放终态 RAM 摘要不一致（执行边界、退休指令与虚拟时间一致）；后续 4 份新录制 20 次回放与 12 轮诊断均无差异，根因未定位。 |
+| **G5 正式性能验收** | **开放。** `rc14` 与 `568690b` 的本机结果仅覆盖各自采样场景。 |
+| **干净 Windows 主机验收** | **开放。** 禁用硬件虚拟化、普通用户账户下的全链路验收待完成（[`tests/clean-host/checks.md`](https://github.com/iron-water/Chrix/blob/main/tests/clean-host/checks.md)）。 |
+| **独立安全审查** | **开放。** 待功能与性能基线稳定后集中执行。 |
+| **依赖、许可证与再分发审查** | **开放。** 公开发布完整二进制包与客体镜像前必须完成。 |
+| **已知能力边界** | Wayland 像素传输仍为受检复制（未零拷贝）；任务级块/网卡流量不可归属；ARM64 客体 GUI 未测；不支持 Windows on Arm 宿主；VirGL 仅限显式有限路径。 |
 
-[项目说明](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md) · [本机验证](https://github.com/iron-water/Chrix/wiki/Build-and-Test-zh-CN#local-validation-record)
+## 许可证
 
-## 源码与运行包条款
-
-源码仓库提供许可证文件，内核、衍生代码、发行版组件和辅助工具各有适用的 SPDX 标识或第三方声明。公开源码树与本地组装包包含的组件不同。完整运行包的发布和再分发审查仍待完成。[LICENSE](https://github.com/iron-water/Chrix/blob/main/LICENSE) · [COPYING](https://github.com/iron-water/Chrix/blob/main/COPYING) · [AArch64 来源声明](https://github.com/iron-water/Chrix/blob/main/native/g2/NOTICE.md) · [打包输入与声明](https://github.com/iron-water/Chrix/blob/main/tests/public-build/inputs.md)
-
-根目录 [LICENSE](https://github.com/iron-water/Chrix/blob/main/LICENSE) 使用自定义 `APACHE2.0NC-1.0`，第 10 条载有 Anthropic 排除条款。请同时核对各文件的 SPDX 标识与第三方声明。
+仓库根目录 [`LICENSE`](https://github.com/iron-water/Chrix/blob/main/LICENSE) 为自定义 **`APACHE2.0NC-1.0`**（第 10 条含 Anthropic 排除条款）。组装运行包或分发时，请同时核对逐文件 SPDX 标识、适用的 [`COPYING`](https://github.com/iron-water/Chrix/blob/main/COPYING)（GPLv2）、[`native/g2/NOTICE.md`](https://github.com/iron-water/Chrix/blob/main/native/g2/NOTICE.md) 以及客体发行版与第三方声明。

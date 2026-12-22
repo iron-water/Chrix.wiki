@@ -1,51 +1,62 @@
-# 架构
+# 架构详解
 
-[English](https://github.com/iron-water/Chrix/wiki/Architecture) · [中文首页](https://github.com/iron-water/Chrix/wiki/Home-zh-CN) · [仓库主页](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md) · [下一页 · 构建与测试](https://github.com/iron-water/Chrix/wiki/Build-and-Test-zh-CN)
+[English](https://github.com/iron-water/Chrix/wiki/Architecture) · [Wiki 首页](https://github.com/iron-water/Chrix/wiki/Home-zh-CN) · [仓库](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md) · [下一页 · 构建与测试](https://github.com/iron-water/Chrix/wiki/Build-and-Test-zh-CN)
 
-<a name="the-windows-native-path"></a>
-
-## Windows 原生路径
-
-每个原生环境在一个 Windows x64 Worker 进程内运行适配版 Linux 内核与客体 CPU 引擎。Broker 和运行时守护进程可以位于独立的 Windows 进程。Linux 负责客体进程调度和系统调用，Linux `fork()` 创建的是客体内核管理的任务。内核经 Linux Kbuild 构建并封装为 Windows PE 映像。`amd64` 与 `arm64` 选择客体用户 ABI、引擎和配套内核，两条原生客体路径均使用 Windows x64 宿主构建。[内核构建](https://github.com/iron-water/Chrix/blob/main/native/g3/build-linux.sh) · [宿主检查与客体 ISA](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Broker.cs#L145-L176)
+## 分层系统架构（`7ee3e8d`，P0–P8）
 
 ```text
-Windows CLI、SDK 或 MCP 客户端
-  └─ Broker             环境身份、租约、权限、存储、本地 IPC
-       └─ 隔离 Worker   原生 shim、Linux 内核、设备、客体 CPU 引擎
-            Linux 程序 → 受检指令执行 → Linux 系统调用、缺页或信号
+客户端：CLI · MCP · .NET/Python/Node SDK · Chrix.Desktop / Chrix.Ui · FuFuCode ext/chrix · Docker CLI
+   │
+   ▼  CurrentUserOnly 命名管道：chrix-<SID>（Machine API v1）| chrix-engine-<SID> | chrix-docker-<SID>
+chrixd（product/Daemon）— 机器目录、能力握手、事件流与双 Docker 端点的唯一所有者
+   │
+   ▼  内部每机 Broker 管道（非公开接口）
+Broker（product/Broker.cs）— 准入、租约、9P、SecretVault/EgressProxy、ComputeBridge、DPAPI 检查点
+   │
+   ▼  私有资源通道 + virtio-vsock（4040–4047）
+Worker（native/g3，零能力 AppContainer）— 原生 shim、适配 Linux PE 内核、virtio 设备、CPU 引擎
 ```
 
-- **Broker** 持有环境记录和可写盘句柄，依据活跃实例及授权处理宿主资源请求。客体使用只读根镜像与独立可写覆盖层。宿主目录、网络服务与可选能力由 Broker 执行访问策略。[Broker](https://github.com/iron-water/Chrix/blob/main/product/Broker.cs) · [具名环境](https://github.com/iron-water/Chrix/blob/main/product/Workspace.cs)
-- **Worker** 的原生 shim 负责内核交接。SMP 使用真实的 Windows 线程和每 vCPU 独立执行状态。设备模型处理 virtio 块设备、控制台、网络和 vsock，并经检查的通道连接 Broker 提供的 9P 等资源。[原生 shim](https://github.com/iron-water/Chrix/blob/main/native/g3/shim-device.c) · [设备模型](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/Virtio.cs)
-- **执行引擎** 解码 Linux 用户态指令。amd64 的快路径使用原生 AOT 及受检在线 DynJIT。C# 解释器、托管 IL 块、固定宿主算术叶函数 HostMath 和冻结的离线 AOT 保留作对照或回退。系统调用进入真 Linux 内核。引擎只分派经过验证的宿主代码，客体字节经解码并接受权限检查。[执行循环](https://github.com/iron-water/Chrix/blob/main/native/x64/Engine.cs) · [AOT 桥](https://github.com/iron-water/Chrix/blob/main/native/x64/Engine.Aot.cs) · [DynJIT](https://github.com/iron-water/Chrix/blob/main/tools/aot/aot_dynjit.h)
+- **控制面（`chrixd`，P0）**：独占拥有机器登记、能力协商、`instanceId`/`expectedId` 守卫、单次原始字节数据流、内存事件后缀与双 Docker 端点（`product/Docker/`）。
+- **Broker**：执行宿主策略，管理磁盘 overlay、9P 共享（锚定根句柄校验卷序列号 + 128 位文件 ID）、IPv4 端口转发、DPAPI `SecretVault` 与选择性 TLS `SecretEgressProxy`、`HostComputeBridge`、`RangeImageStore`、`Capsule` 与热检查点存储。
+- **Worker**：在零能力 Windows AppContainer 与 Job 对象中运行适配的 Linux 内核（经 Kbuild 构建并打包为 Windows x64 PE DLL）。SMP 使用真实 Windows 线程与每 vCPU 状态；托管代码禁止 `unsafe`（`AllowUnsafeBlocks=false`），仅在正常托管线程栈上经受检接口访问客体内存，内核绝不直接回调 C#。
 
-amd64 开发包默认使用 Chrix init 作为 PID 1。在配有 systemd 的 Ubuntu 上，常规启动可显式选择 `--init systemd`。[上手示例](https://github.com/iron-water/Chrix/wiki/Getting-Started-zh-CN#boot-ubuntu-with-systemd)
+## 私有 `virtio-vsock` 端口映射（`native/g3/managed/Vsock.cs`）
 
-## 状态与交接
+| 端口 | 用途 |
+| ---: | --- |
+| `4040` | 控制与客体代理（带 `CHRXACT1` 的内核仅允许初始命名空间 `CAP_SYS_ADMIN` 连接） |
+| `4041` | 授权宿主命令 |
+| `4042` | 有界共享内存（`ShmStore`，JSON + `"CSHM"` 192 KiB 二进制帧） |
+| `4043` | 本地算力桥接（`"CBIO"` 48 KiB 流式帧） |
+| `4044` | Wayland / XWayland 显示中继（`CWLD` v1） |
+| `4045` | 私有 Docker 引擎中继（`chrix-engine` HTTP/1.1 → 客体 `dockerd`） |
+| `4046` | 声音中继（`AUD1` v1 → Windows WASAPI） |
+| `4047` | 显式授权的有限 VirGL 路径 |
 
-amd64 原生执行核心统一管理 vCPU 寄存器、软件 MMU、TLB 与物理代码页帧登记。访存通过 Linux 页表翻译客体虚拟地址，检查读、写、执行权限，并核对有界 RAM 范围。映射变化、自修改代码及设备写入通过地址空间和代码页帧代际影响翻译结果的复用。各 vCPU 保留自己的交接状态，在共享物理页上遵循同样的一致性检查。[受检内存](https://github.com/iron-water/Chrix/blob/main/native/g2/managed/Memory.cs) · [原生核心回归](https://github.com/iron-water/Chrix/blob/main/tests/aot/test_native_core.py)
+## 执行核心与内核里程碑
 
-内核在原生 Windows Fiber 上运行。托管代码在正常托管线程栈上执行，P/Invoke 经同一线程、同一栈返回，内核边界禁止直接回调 C#。托管执行器通过受检 API 访问客体 RAM，Worker 项目显式关闭 C# `unsafe`。[Worker 工程](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/Chrix.Worker.csproj) · [原生交接入口](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/Program.cs)
+amd64 引擎（[`native/x64/`](https://github.com/iron-water/Chrix/blob/main/native/x64/)）通过 [`tools/aot/aot_dynjit.h`](https://github.com/iron-water/Chrix/blob/main/tools/aot/aot_dynjit.h) 按严格 W^X 把客体指令翻译为受检宿主代码，结合软件 MMU、物理帧代际 SMC 检查、XMM/YMM 惰性同步、shim-Fiber 快速桥、每地址空间 `chrix_tlb_gen` ASID 与可选 Broker 缓存（[`jitcache-broker.hpp`](https://github.com/iron-water/Chrix/blob/main/native/g3/jitcache-broker.hpp)）；C# 解释器、IL 块、HostMath 与离线 AOT 保留为回退路径。
 
-`jit` 模式使用当前构建与宿主支持的快路径。配套的 `XFP4` 内核和满足能力要求的宿主可以暴露 x86-64-v3 特性，包括 AVX2、FMA、BMI 和 XSAVE。旧 CPU 暴露较小的客体特性集合。翻译 DLL 缺失或不兼容时可能走保留的执行路径。复现时可核对客体 CPU 特性和实际执行计数。[amd64 ABI](https://github.com/iron-water/Chrix/blob/main/native/x64/abi.py) · [快路径选择](https://github.com/iron-water/Chrix/blob/main/native/x64/Engine.Aot.cs)
+- **W0–W5（统一原生执行核心）**：统一寄存器/vCPU 状态、可执行映射提示、持久化翻译缓存、64 位物理偏移（amd64 内存上限提升至 **8192 MiB**）与 `KW_PARK` 热检查点/分叉/恢复。
+- **P4–P5 引擎与 I/O 优化**：内联 FMA3/F16C/VGATHER/VEX AES-NI/AVX2、14 槽 XMM/YMM 寄存器缓存、受检 Slab-0 `REP MOVS/STOS`、消除 4c–8c SMP 编译锁/TLB 风暴、句柄相对 1 MiB 9P I/O、零 LOH `virtio-blk` 批处理（`--disk-cache durable|unsafe`）、事件驱动 RX 门铃唤醒与整页 `jitcache` 批量物化。
+- **内核加固与原语**：开放 x86-64 `containers` 配置（`cgroup v2`、namespaces、`OVERLAY_FS`、`VETH`/`BRIDGE`、`nftables`）、**Landlock v11**、完整 BPF syscall 验证器（无 BPF JIT）、修复后的 x86-64 `seccomp` ABI（`AUDIT_ARCH_X86_64`）、三层开关受控 `io_uring`（编译期 `CHRIX_IO_URING`、启动参数 `chrix.io_uring=`、sysctl；拒绝 `SQPOLL`/`NO_MMAP`/`IOPOLL`/`ZCRX`）、`CHRXEVT1` 有界事件批次与 `CHRXACT1` cgroup v2 任务计量。
 
-## W0–W5 执行核心里程碑
+## P0–P8 产品层模块对照
 
-| 里程碑 | `568690b` 的实现范围 |
-| --- | --- |
-| **W0 · 基线与度量** | 固定代表性负载与测试输入，保留参考引擎，使用差分测试和 oracle 向量作为后续优化的验收依据。[冻结 npm 夹具](https://github.com/iron-water/Chrix/blob/main/tests/npm-install/README.md) · [amd64 指令测试工程](https://github.com/iron-water/Chrix/blob/main/tests/x64/Arithmetic.csproj) |
-| **W1 · 统一原生执行状态** | 统一 amd64 寄存器、vCPU 交接、受检地址翻译和代码页帧跟踪，保留原解释器、IL、HostMath 和离线 AOT 路径的回归。[状态桥](https://github.com/iron-water/Chrix/blob/main/native/x64/Engine.Aot.cs) · [原生核心测试](https://github.com/iron-water/Chrix/blob/main/tests/aot/test_native_core.py) |
-| **W2 · 可执行映射提示** | Linux 对映射、权限变化和取消映射发布有界提示，供执行核心做范围失效或安排提前翻译。提示缺失或过期时，页权限、地址空间代际及代码帧复核继续决定能否复用代码。[内核接入](https://github.com/iron-water/Chrix/blob/main/native/g3/smp-kernel.py) · [提示处理](https://github.com/iron-water/Chrix/blob/main/tools/aot/aot_exec_hints.h) |
-| **W3 · 翻译缓存** | Broker 收集缓存未命中，按条件在后台生成并持久化翻译。复用按构建身份、vCPU 配置及代码页内容等信息校验。损坏或不匹配的缓存会被丢弃，运行时重新翻译或走受检路径。[Broker 缓存](https://github.com/iron-water/Chrix/blob/main/native/g3/jitcache-broker.hpp) · [缓存格式](https://github.com/iron-water/Chrix/blob/main/tools/aot/aot_jitcache.h) |
-| **W4 · 64 位物理地址** | RAM 区间、物理偏移和相关长度改用 64 位。amd64 配置上限由 1536 MiB 提升到 8192 MiB，仍受宿主可用内存、提交额度及租约限制。ARM64 上限保持 1536 MiB。[RAM 访问](https://github.com/iron-water/Chrix/blob/main/native/g2/managed/Memory.cs) · [内存准入](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Admission.cs#L20-L31) |
-| **W5 · 活机器** | amd64 在 Linux `KW_PARK` 和设备静止点生成检查点。新的 Worker 恢复客体 RAM、任务和设备，重建宿主资源。操作方式见[活机器](https://github.com/iron-water/Chrix/wiki/Live-Machine-zh-CN)。[检查点存储](https://github.com/iron-water/Chrix/blob/main/product/HotMachineStore.cs) |
+| 编号 | 模块 | 关键目录 / 文件 |
+| --- | --- | --- |
+| **P0** | `chrixd`、Machine API v1 与多语言 SDK | `product/Daemon/`、`api/machine-v1/`、`sdk/{dotnet,python,js,browser}/` |
+| **P1** | 热共享、端口与宿主授权 | `api/live-v1/`、`product/Live{Grants,Metadata,Ports}.cs`、`product/HotMachineStore.cs` |
+| **P2** | FuFuCode `provider-v1` 扩展 | `api/provider-v1/`、`tests/provider-v1/`（运行时在 FuFuCode `ext/chrix/`） |
+| **P3** | Docker 引擎模式（`chrix-engine`） | `api/docker-v1/`、`product/Docker/Engine/` |
+| **P4** | Docker 隔离模式（`chrix`） | `product/Docker/Isolated/` |
+| **P5** | 桌面管理界面（`Chrix.Ui` / `Chrix.Desktop`） | `ui/Chrix.Ui/`、`ui/Chrix.Desktop/` |
+| **P6** | Wayland、XWayland、声音与 VirGL | `api/{wayland,audio}-v1/`、`ui/Chrix.{Wayland,Audio}/`、`product/VirglRuntime.cs` |
+| **P7** | 事件、预算与确定性整机回放 | `api/events-v1/`、`product/Replay*.cs`、`native/g3/event-task.h`、`tests/telemetry/` |
+| **P8** | ARM64 兼容层对齐 | `native/g2/arm64/`、`product/HotMachineStore.cs`（machine `183`） |
 
-Z3 等形式化验证工具用于开发期辅助核对指令翻译规则。规则启用仍以差分测试和固定 oracle 向量为门槛。运行时执行已选定的翻译逻辑，无需求解器进程。[翻译构建入口](https://github.com/iron-water/Chrix/blob/main/tools/aot/chrix_aot.py) · [形式化验证入口](https://github.com/iron-water/Chrix/blob/main/tools/aot/formal/run.py)
+## ARM64 与 Wasm 边界
 
-<a name="arm64-wasm-and-sdk-boundaries"></a>
-
-## ARM64、Wasm 与 SDK
-
-- **Windows x64 上的 ARM64 客体**使用独立的 ARM64 内核资产和托管执行引擎。Ubuntu、Alpine 和 Debian 工作负载使用普通启动与冷盘生命周期，live restore 当前仅支持 amd64。[ARM64 引擎](https://github.com/iron-water/Chrix/blob/main/native/g2/arm64/Arm64Vm.cs) · [软件验证](https://github.com/iron-water/Chrix/blob/main/tests/software/README.md)
-- **浏览器与便携 Node Wasm**运行独立的 Wasm 内核构建和 ARM64 解释器。浏览器以来源及配置文件为范围使用 OPFS，便携 Node 使用自己的本地存储。各后端在配套资产内完成快照恢复，原生 Windows 与 Wasm 之间只能交换普通文件，磁盘与快照格式各自独立。[浏览器 SDK](https://github.com/iron-water/Chrix/blob/main/sdk/browser/README.md) · [便携 Node](https://github.com/iron-water/Chrix/blob/main/sdk/js/README.md)
-- **Windows SDK 与 FuFuCode**通过 Windows CLI 和 Broker 请求执行及文件操作。[FuFuCode 集成](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration-zh-CN) 在符合条件的工作区使用原生 live CLI。[Python SDK](https://github.com/iron-water/Chrix/blob/main/sdk/python/README.md) · [Windows Node SDK](https://github.com/iron-water/Chrix/blob/main/sdk/js/README.md)
+- **Windows x64 上的 ARM64 客体**：使用独立 ARM64 资产与 PE 内核（`worker/chrix-kernel.dll`，machine `183`），已对齐热恢复、双 Docker 端点与 `provider-v1`（不设性能对齐目标；暂不支持 Windows on Arm 宿主）。
+- **Wasm（浏览器与便携 Node）**：独立 ARM64 Wasm 内核与解释器，使用 OPFS/本地存储与独立快照格式，握手返回 Wasm 子集能力。

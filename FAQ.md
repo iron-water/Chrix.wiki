@@ -2,42 +2,42 @@
 
 [简体中文](https://github.com/iron-water/Chrix/wiki/FAQ-zh-CN) · [Wiki home](https://github.com/iron-water/Chrix/wiki/Home) · [Repository](https://github.com/iron-water/Chrix/blob/main/README.md)
 
-## Does running Chrix require WSL, Hyper-V or a driver?
+## Does running Chrix require WSL, Hyper-V, or a kernel driver?
 
-The Windows x64 native runtime is a user-space application and runs without WSL, Hyper-V, WHP or a ring-0 driver. Kernel and image preparation can use an existing Linux or WSL build environment. Formal acceptance on a clean Windows system without virtualization support is still open. [Getting Started](https://github.com/iron-water/Chrix/wiki/Getting-Started) · [Open gates](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations#open-gates)
+No. The Windows x64 native runtime runs as a user-space application without WSL, Hyper-V, WHP, or a ring-0 Chrix driver. Building the Linux kernel and guest images can use a Linux/WSL build host. Formal clean-host verification with virtualization disabled remains open.
 
-## Who handles Linux system calls?
+## Who owns machine state and handles Linux syscalls?
 
-The adapted Linux kernel inside the Worker implements Linux syscall semantics. The guest execution engine runs Linux programs and hands syscalls, faults and interrupts to the kernel. The broker handles host-side resources and policy. [Architecture](https://github.com/iron-water/Chrix/wiki/Architecture#the-windows-native-path)
+`chrixd` is the single owner of machine registration and lifecycle state over [Machine API v1](https://github.com/iron-water/Chrix/blob/main/api/machine-v1/README.md). Inside each Worker process, the adapted Linux kernel handles real Linux syscalls; the execution engine runs user code and passes syscalls, faults, and interrupts to the kernel.
 
-## Can I run it directly from a Git clone?
+## Does ARM64 support live checkpoint, fork, and restore now?
 
-A clone gives you the source, tests and build scripts. You can build the managed CLI and view `--help` with the pinned .NET SDK. Booting Linux also requires the matching native runtime, kernel and image assets. [Build and Test](https://github.com/iron-water/Chrix/wiki/Build-and-Test#assemble-a-bootable-development-runtime)
+Yes. With P1 and P8 (`7ee3e8d`), both **amd64 and ARM64** guests support live checkpoint, fork, restore, writable 9P shares, port publishing, and grant rebinding. ARM64 live recovery has been exercised locally at 2 vCPUs / 4096 MiB (using a Windows x64 host and ARM64 guest assets). ARM64 has no performance-parity target, and Windows on Arm hosts remain unsupported.
 
-## What do amd64 and ARM64 refer to?
+## Why are there two Docker contexts (`chrix-engine` and `chrix`)?
 
-In CLI architecture flags they name the guest Linux ABI. Windows x64 is the host for both native guest paths in this baseline. `--arch amd64` selects the main development path. The ARM64 guest uses separate kernel and distribution assets and the maintained ARM64 engine. A native Windows ARM64 host build is outside this baseline. [Architecture](https://github.com/iron-water/Chrix/wiki/Architecture#arm64-wasm-and-sdk-boundaries) · [Worker project target](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/native/g3/managed/Chrix.Worker.csproj#L3-L10)
+They represent two different state owners and never share state or silently fall back to each other: `chrix-engine` proxies to a real `dockerd` inside an engine machine (vsock `2:4045`), while `chrix` is a host-managed isolated container runtime (`containerd`/EROFS/BuildKit/Compose DNS/Ryuk) with pre-warmed container template reuse. Neither replaces Docker Desktop's default `docker_engine` pipe. [Docker and Containers](https://github.com/iron-water/Chrix/wiki/Docker-and-Containers)
 
-## Which Linux workloads have been exercised?
+## Can Chrix run Linux GUI applications and audio?
 
-The amd64 path has run Ubuntu 26.04.1 with glibc 2.43, pinned Alpine tools, native Linux Node/npm and compiler workloads. The development package boots with Chrix init by default. An explicit `--init systemd` boot has been exercised with compatible Ubuntu assets. ARM64 tests cover Ubuntu, Alpine and Debian with matching assets. Treat support as specific to the tested kernel, guest image, ABI and workload. [Software test matrix](https://github.com/iron-water/Chrix/blob/main/tests/software/README.md) · [AMD64 workload tests](https://github.com/iron-water/Chrix/blob/main/tests/software/native-ubuntu.py)
+Yes on amd64 with explicit opt-in leases. Wayland and XWayland apps (`foot`, GTK3, Firefox local pages, `xterm`) run over vsock `2:4044` using checked chunked pixel copies and opt-in UTF-8 clipboard. PulseAudio/PipeWire-Pulse audio bridges to Windows WASAPI over vsock `2:4046` inside standalone `Chrix.Desktop`, and a limited opt-in VirGL path sits on `2:4047`. ARM64 guest GUI is untested. [Desktop and Linux Apps](https://github.com/iron-water/Chrix/wiki/Desktop-and-Linux-Apps)
 
-## What is the difference between a cold snapshot and a live checkpoint?
+## What happened to `integrations/FuFuCode/`?
 
-A cold snapshot stores writable disk state for a later boot. A live checkpoint on Windows amd64 also records memory and Linux process state and can start a child in a fresh Worker. The source resumes after capture. Host resources are rebuilt, and established guest TCP streams reset in the child. Use cold disk tools for ARM64. [Live Machine](https://github.com/iron-water/Chrix/wiki/Live-Machine#cold-disk-workflow-and-local-evidence)
+It was removed in `7ee3e8d` and replaced by the generic [`provider-v1`](https://github.com/iron-water/Chrix/blob/main/api/provider-v1/README.md) extension loaded from `ext/chrix/` in FuFuCode. It uses `Chrix.Sdk` against `chrixd`, adds 21 lock keys (all defaulting to `Free`), and projects guest worktrees over NTFS ProjFS/CloudFiles. [FuFuCode Integration](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration)
 
-## Can I move a checkpoint to a different account, host or backend?
+## Is kernel event tracing or replay enabled by default?
 
-Use live checkpoints within the compatible native amd64 build and source environment under the same Windows account. Native live metadata is user-bound, and the restore checks boot artifacts and machine shape. Wasm snapshots have their own identity and storage rules. Transfer ordinary files when moving data between backends. [Checkpoint data](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations#checkpoint-data) · [Portable SDK](https://github.com/iron-water/Chrix/blob/main/sdk/js/README.md)
+No. Kernel event capture (`events-v1`) is opt-in and redacts paths, command lines, IPs, and secrets before queuing. Whole-machine deterministic replay (`replay.*`) is a separate single-vCPU offline backend (not an event log). See [Telemetry and Replay](https://github.com/iron-water/Chrix/wiki/Telemetry-and-Replay) for the open root-cause note on the first `rc14p` replay RAM mismatch.
 
-## Is browser mode the same as the Windows Node SDK?
+## How are API keys kept out of the guest?
 
-The Windows Node SDK is a client for the Windows runtime. The browser SDK and the portable Node `PortableMachine` boot a local Wasm backend with its own ARM64 guest interpreter. The browser stores data in its origin-private file system, scoped to the browser profile and origin. [Browser SDK](https://github.com/iron-water/Chrix/blob/main/sdk/browser/README.md) · [Node execution paths](https://github.com/iron-water/Chrix/blob/main/sdk/js/README.md)
+Use `chrix secret set NAME` (DPAPI `SecretVault`) with `--egress-policy` (`SecretEgressProxy`) so credentials stay inside Broker memory and are injected selectively on matched HTTPS requests. [CLI, SDKs and MCP](https://github.com/iron-water/Chrix/wiki/CLI-and-SDK#secret-injecting-egress-proxy)
 
-## Will FuFuCode run every command in Chrix after I enable it?
+## Can I run Chrix straight from a Git clone?
 
-Guest `run_command` routing requires the opt-in flag and a session in a registered Chrix-managed view. Other sessions use the existing FuFuCode route. In a Chrix view, command text uses a Linux shell and the cwd must map into the guest. [FuFuCode Integration](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration#workspace-and-command-behavior)
+You can build the CLI, Worker, `.NET` SDK, and `Chrix.Desktop` and run `tools/product-contracts.py` right from the clone with .NET 11 SDK and Python. Booting Linux also requires matched compiled kernel DLLs and guest image assets. [Build and Test](https://github.com/iron-water/Chrix/wiki/Build-and-Test)
 
-## Can I deploy this for untrusted workloads or redistribute a binary bundle?
+## What license does Chrix use?
 
-The supported scope is trusted local development. The performance, clean-host, independent security and distribution gates still need the work listed in [Security and Limitations](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations#open-gates). Check the applicable source and component terms when assembling a development runtime. [Repository license section](https://github.com/iron-water/Chrix/blob/main/README.md#license)
+The root [`LICENSE`](https://github.com/iron-water/Chrix/blob/main/LICENSE) is custom `APACHE2.0NC-1.0` (includes an Anthropic exclusion in section 10). Check individual SPDX headers, [`COPYING`](https://github.com/iron-water/Chrix/blob/main/COPYING), and third-party notices for assembled packages and guest images.

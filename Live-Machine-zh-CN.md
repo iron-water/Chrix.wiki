@@ -1,14 +1,10 @@
 # 活机器
 
-[English](https://github.com/iron-water/Chrix/wiki/Live-Machine) · [中文首页](https://github.com/iron-water/Chrix/wiki/Home-zh-CN) · [仓库主页](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md) · [下一页 · FuFuCode 接入](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration-zh-CN)
+[English](https://github.com/iron-water/Chrix/wiki/Live-Machine) · [Wiki 首页](https://github.com/iron-water/Chrix/wiki/Home-zh-CN) · [仓库](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md) · [下一页 · Docker 与容器](https://github.com/iron-water/Chrix/wiki/Docker-and-Containers-zh-CN)
 
-W5 允许运行中的 amd64 环境保存客体进程状态，并在新的 Windows Worker 中续跑。源环境完成捕获后继续运行，分叉或恢复的子环境有独立的实例 ID 和可写覆盖盘。创建和恢复检查点时使用同一 Windows 用户、同一 `CHRIX_HOME` 与兼容的 amd64 运行包及镜像资产。[Live CLI](https://github.com/iron-water/Chrix/blob/main/product/LiveCli.cs) · [分叉与恢复实现](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Branching.cs#L1063-L1126)
+Chrix 的 live 模式保存客体 RAM、可写 Linux 内核状态（`KW_PARK`）与静默后的设备状态，让运行中的环境能在新的 Windows Worker 中恢复。自 P1 与 P8（`rc14`/`rc14p`）起，热恢复已覆盖 **amd64 与 ARM64 双架构**（ARM64 已实测 2 vCPU / 4096 MiB），并支持记录和重验已授权的 9P 共享、已发布端口与宿主授权引用。[live-v1 契约](https://github.com/iron-water/Chrix/blob/main/api/live-v1/README.md) · [HotMachineStore](https://github.com/iron-water/Chrix/blob/main/product/HotMachineStore.cs)
 
-## 启动、保存检查点与分叉
-
-示例创建全新的 `restricted --offline` amd64 环境。Live 启动会拒绝宿主目录共享、端口转发和不符合 live 契约的额外宿主授权。vCPU 和 RAM 在 `create` 或停机 `configure` 时设置。`live start ENV` 默认前台运行，可在另一终端执行控制命令。加 `--detach` 会启动后台 Broker，并在客体能响应请求后返回。[Live 准入](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Workspace.cs#L111-L136) · [前台及后台启动](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/LiveCli.cs#L55-L112)
-
-**清理提醒**　下面的 `live drop` 会删除本例创建的两台子机及其写入。父环境和具名检查点会保留。
+## 启动、检查点、分叉与恢复
 
 ```powershell
 .\chrix.exe create wiki-live restricted --arch amd64 --offline --cpus 2 --ram 512
@@ -26,53 +22,55 @@ W5 允许运行中的 amd64 环境保存客体进程状态，并在新的 Window
 .\chrix.exe live drop wiki-task-b
 ```
 
-两次 `cat` 应输出 `ready`。标记写在客体 tmpfs 中，子机能读取它表明客体内存得到恢复。[黑盒测试](https://github.com/iron-water/Chrix/blob/main/tests/live/live_machine_test.py)
+ARM64 只需配合对应资产与内核（`worker/chrix-kernel.dll`）传入 `--arch arm64`。两次 `cat` 均应从客体 tmpfs 输出 `ready`。`checkpoint` 保持父机继续运行；`fork` 将父机当前状态分叉为子机（可选尾参数指定可复用标签）；`restore` 在父机停机后仍可从已有标签启动子机；`live drop` 停止并删除子机，保留父机与具名检查点。
 
-| 子命令 | 行为 |
-| --- | --- |
-| `checkpoint ENV LABEL` | 发布新的不可变检查点。源环境从静止点恢复并继续提供服务。 |
-| `checkpoints ENV` | 列出当前环境的 live 检查点及标签。 |
-| `fork ENV CHILD [NEW-LABEL]` | 捕获运行中源机的当前状态，并启动新子机。给出尚未使用的 `NEW-LABEL` 会保留本次创建的检查点。复用已有标签使用 `restore`。 |
-| `restore ENV LABEL CHILD` | 从已有标签恢复到全新的 Worker 和子环境。源环境可以已经关机。 |
-| `drop CHILD` | 停止并移除 live 子分支及其可写状态。需要以后恢复时，保留持有标签的源环境。 |
+`live status` 返回 `running`、`processState`、`restored`、`backend` 与 `workerPid`；恢复后的子机应看到 `processState: true` 与 `restored: true`。
 
-`live status` 返回 `running`、`processState`、`backend` 等字段。运行中的实例另有 `restored` 和 `workerPid`。`fork`／`restore` 结果中的 `processState: true` 与子机状态中的 `restored: true` 可共同确认客体曾从检查点恢复。运行中的源机也会报告 `processState: true`，表示该实例可以保存活态。[状态实现](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/HotMachineStore.cs#L114-L124) · [分叉返回值](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Branching.cs#L1113-L1117)
+## 9P 共享、端口与宿主授权（P1）
 
-## 执行与取消客体命令
+按 [`api/live-v1/checkpoint.schema.json`](https://github.com/iron-water/Chrix/blob/main/api/live-v1/checkpoint.schema.json) 与 Machine API v1（`share.*`、`port.*`、`permissions.*`）：
 
-`live exec` 由调用方提供 `--id`，在同一运行实例中避免与执行中的命令重复。ID 为 1–64 个 ASCII 字符，首字符是字母或数字，其余也可使用 `-`、`_` 或 `.`。`--cwd` 为客体绝对路径，默认 `/`。`--` 后是客体绝对程序路径和字面 argv。需要 shell 解释时，显式调用 `/bin/sh -c`。标准输出、标准错误分流并保留客体退出码。超时允许 1–120 秒，默认 120 秒。使用 `--stdin` 可传入最多 48 KiB，发送完成后关闭输入以开始执行。[CLI 参数与传输](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/LiveCommand.cs#L19-L119) · [客体命令封装](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/GuestProgram.cs#L9-L41)
+- **9P 共享（`shares[]`）**：元数据只记录槽位、挂载标签、客体路径、权限上限（`ro`/`rw`）、`grantRef`、`rootIdentity`（卷序列号 + 128 位文件 ID）、`msize`、活动 FID 与 QID 缓存，绝不写入宿主路径。恢复时在锚定根句柄上重新校验目录身份与祖先路径，拒绝被替换的根或越界符号链接。分叉**不会**对宿主目录做 CoW 拷贝；由 `rw` 收紧到 `ro` 时原写 FID 会转为 stale。
+- **已发布端口（`ports[]`）**：仅记录具体 IPv4 TCP/UDP 绑定（`hostAddress`、`hostPort`、`guestPort`），禁止通配地址。`snapshot.fork` **不继承宿主监听**，需在子机重新 `port.publish`；`snapshot.restore` 默认 `onPortConflict: fail`（`-32005`），仅在显式请求 `allocate` 时改配新端口。
+- **宿主授权（`grants[]`）**：仅保存 `hostCommands`、`egress`、`sharedMemory` 与 `compute` 的不透明不可变 `grantRef`（绝不含密钥、令牌或凭据槽内容）。恢复后的有效权限严格取「检查点上限 ∩ 源实例当前未撤销授权 ∩ 当前策略/锁 ∩ 调用方收紧」的交集，已撤销授权不会复活。
 
-按上节步骤停机后，在第一个终端重新启动源环境并运行长命令。等待期间，在第二个终端以同一用户、相同环境目录和执行 ID 发出取消。
+元数据为 UTF-8 JSON（上限 16 MiB），经绑定当前用户的 Windows DPAPI 封印；RAM、内核、状态与磁盘 bank 逐一核对长度、SHA-256、运行包匹配与架构编号（amd64=`62`、arm64=`183`）。
+
+## 运行与取消客体命令
 
 ```powershell
-.\chrix.exe live start wiki-live --detach
+# 终端 1
 .\chrix.exe live exec wiki-live --id example-sleep -- /bin/sleep 60
-```
-
-```powershell
+# 终端 2（同一 Windows 用户、CHRIX_HOME 与运行包）
 .\chrix.exe live cancel wiki-live --id example-sleep
 ```
 
-取消管道同时绑定当前 Windows 用户、环境实例 ID 和执行 ID。客体代理终止对应进程组，原 `live exec` 退出码为 `130`。找不到活动执行项或取消管道不可用时，`live cancel` 报错。示例完成后可用 `.\chrix.exe stop wiki-live` 关机。[取消实现](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/LiveCommand.cs#L94-L159)
+`--id` 为 1–64 个 ASCII 字符（`[A-Za-z0-9._-]`，以字母或数字开头），`--cwd` 为客体绝对路径，`--timeout` 范围 1–120 秒，`--stdin` 上限 48 KiB（大二进制无长度上限传输请走 `chrixd` 的 `exec.run` / `fs.write`）。取消会终止客体进程组并返回 `130`。
 
-<a name="what-resumes"></a>
+## 冷盘 CoW 分支与秒级回滚
 
-## 快照中的状态
+当允许重启（或做智能体命令级多分支试错）时，[`product/Branching.cs`](https://github.com/iron-water/Chrix/blob/main/product/Branching.cs) 提供停机整盘 CoW 克隆（ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` 块克隆 / NTFS 稀疏拷贝），并校验 ext4 超级块与 SHA-256：
 
-| 对象 | 恢复行为 |
+```powershell
+.\chrix.exe branch checkpoint work clean
+.\chrix.exe branch checkpoints work
+.\chrix.exe branch fanout work 3 --prefix try- --from-snapshot clean --group exp1
+.\chrix.exe branch list work --group exp1
+.\chrix.exe branch promote try-1 --target work --backup-label before-promote --discard-siblings
+.\chrix.exe rollback work clean --keep-backup
+.\chrix.exe branch prune work --group exp1
+```
+
+分支默认 `restricted --offline` 且不继承宿主共享与端口转发。`fanout` 支持 1–16 个隔离并行分支并在中途失败时回滚；`promote` 按字典序持有双独占租约原子替换 `overlay.ext4`，保留目标环境的 `instanceId` 与授权。
+
+## 恢复项与重置项对照
+
+| 检查点内 | 恢复 / 分叉后 |
 | --- | --- |
-| 客体 RAM、每 vCPU 的边界记录与 Linux 内核可写状态 | Linux `KW_PARK` 提供任务恢复点。子 Worker 在固定地址映射校验过的写时复制 section（Windows 内存映射区），从客体恢复点续跑。已运行的任务、PID 和 tmpfs 数据可随之恢复。 |
-| 设备队列与磁盘 | 参与捕获的 vCPU 已到达边界，并且设备没有活动 DMA。恢复时校验队列布局与归属，重新连接设备，子机使用独立的可写盘。 |
-| 环境和运行包身份 | 绑定源实例、根镜像、initramfs、内核、shim、RAM 和 CPU 拓扑。恢复检查各状态文件的长度和 SHA-256，以及当前 Windows 用户的 DPAPI 元数据封印。 |
-| 客体网络 | 子机重置已建立的 TCP 流。在支持的范围内保留客体监听 socket，由客户端重新连接。子机轮换 `boot_id` 并更新随机状态。 |
-| 宿主资源 | 子 Worker 新建 Windows Fiber、句柄、IPC 和进程内 JIT 状态。检查点排除原有宿主能力授权。 |
+| 客体 RAM、vCPU 状态、`KW_PARK` 内核可写状态 | 新 Worker 映射 COW 段并继续运行 Linux 任务与 PID。 |
+| 静默后的 virtio 队列与可写盘 | 设备重新绑定，子机获得独立可写 overlay。 |
+| 9P 根身份、FID/QID、端口元组、`grantRef` | 重验目录身份；分叉清零监听（恢复按策略重绑）；授权取当前策略交集。 |
+| 网络连接与随机源 | 已建立 TCP 流重置，监听套接字保留，`boot_id` 与熵源轮换。 |
+| 宿主 Fiber、句柄、JIT 缓存、vsock 流 | 在新 Worker 中重建；Wayland/音频/Docker vsock 流按 transport-reset 断开并在新租约/epoch 下重连。 |
 
-Broker 将 RAM、内核、设备和磁盘状态写入暂存目录，数据齐全后通过重命名发布。可用时通过内核空闲页位图跳过未使用 RAM。恢复会拒绝不匹配、损坏或形状非法的检查点，失败时清理此次创建的目标。客体 RAM 和盘可能含凭据，数据处理边界见[安全与限制](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations-zh-CN#checkpoint-data)。[检查点存储](https://github.com/iron-water/Chrix/blob/main/product/HotMachineStore.cs) · [快照格式](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/HotState.cs) · [原生恢复边界](https://github.com/iron-water/Chrix/blob/main/native/g3/live-machine.h)
-
-<a name="cold-disk-workflow-and-local-evidence"></a>
-
-## 冷盘流程与验证
-
-普通 `snapshot`／`restore` 与 `branch checkpoint`／`branch rollback` 在停机后保存磁盘，下一次启动重新建立客体进程。ARM64 继续使用冷盘流程。Wasm 快照有独立契约，amd64 live 的当前恢复范围是同一 Windows 用户的本机兼容构建。跨机器迁移、通用快照交换和 ARM64 live restore 继续留待后续。[冷盘实现](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Workspace.cs#L151-L224) · [Wasm 快照](https://github.com/iron-water/Chrix/blob/main/sdk/browser/README.md)
-
-本机回归验证了父机继续运行、父子写盘隔离、tmpfs 和活跃任务恢复、二次恢复、取消及损坏状态拒绝。双 vCPU、512 MiB 的持续负载中，父子都完成计算，子机产生不同随机样本，旧回环 TCP 流重置后测试监听仍能接收新连接。测试命令和范围见[构建与测试](https://github.com/iron-water/Chrix/wiki/Build-and-Test-zh-CN#local-validation-record)。[生命周期黑盒](https://github.com/iron-water/Chrix/blob/main/tests/live/live_machine_test.py) · [持续负载分叉](https://github.com/iron-water/Chrix/blob/main/tests/live/busy_fork.py)
+提示：存在活动 cgroup v2 `EXE1` 任务准入或已配置任务预算时，热检查点会被冲突拒绝，以防通过分叉/恢复绕过预算。详见[观测与回放](https://github.com/iron-water/Chrix/wiki/Telemetry-and-Replay-zh-CN)。

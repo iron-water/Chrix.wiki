@@ -2,48 +2,61 @@
 
 [简体中文](https://github.com/iron-water/Chrix/wiki/Architecture-zh-CN) · [Wiki home](https://github.com/iron-water/Chrix/wiki/Home) · [Repository](https://github.com/iron-water/Chrix/blob/main/README.md) · [Next · Build and test](https://github.com/iron-water/Chrix/wiki/Build-and-Test)
 
-## The Windows native path
-
-Each native environment runs its adapted Linux kernel and guest CPU engine in a single Windows x64 Worker process. Separate Windows processes can own or broker that Worker. Linux user processes are managed by Linux inside the Worker, so a Linux `fork()` creates Linux task state. The build scripts use Linux Kbuild and package the linked kernel as a Windows PE image. The guest architecture selects the Linux user ABI and the compatible engine. Both native guest kernel variants use an x64 Windows host build. [Kernel build](https://github.com/iron-water/Chrix/blob/main/native/g3/build-linux.sh) · [Guest ISA selection](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Broker.cs#L147-L176)
+## Layered system architecture (`7ee3e8d`, P0–P8)
 
 ```text
-Windows CLI, SDK or MCP client
-  -> product broker     policy, instance identity, leases, storage, local IPC
-  -> isolated Worker    native shim, Linux kernel, virtual devices, guest CPU engine
-       Linux program -> checked instruction execution -> Linux syscall, fault or signal
+Clients: CLI · MCP · .NET/Python/Node SDKs · Chrix.Desktop / Chrix.Ui · FuFuCode ext/chrix · Docker CLI
+   │
+   ▼  CurrentUserOnly named pipes: chrix-<SID> (Machine API v1) | chrix-engine-<SID> | chrix-docker-<SID>
+chrixd (product/Daemon) — single owner of machine catalog, capabilities, events, Docker endpoints
+   │
+   ▼  Internal per-machine broker IPC (non-public)
+Broker (product/Broker.cs) — admission, leases, 9P, SecretVault/EgressProxy, ComputeBridge, DPAPI checkpoints
+   │
+   ▼  Private resource channel + virtio-vsock (4040–4047)
+Worker (native/g3, zero-cap AppContainer) — native shim, adapted Linux PE kernel, virtio devices, CPU engine
 ```
 
-- **Broker.** Holds environment and policy records, owns disk and host-resource access and checks requests against the active instance. Filesystems are presented through a read-only root and a writable overlay. Host directory shares, networking and optional host services are managed through explicit policy. [Broker code](https://github.com/iron-water/Chrix/blob/main/product/Broker.cs) · [Workspace code](https://github.com/iron-water/Chrix/blob/main/product/Workspace.cs)
-- **Worker.** The native shim runs kernel code and joins vCPUs and devices at quiescent boundaries. SMP uses real Windows threads with per-vCPU state. The managed device model connects virtio block, console, 9P, network and vsock queues to the broker. [Native shim](https://github.com/iron-water/Chrix/blob/main/native/g3/shim-device.c) · [Device model](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/Virtio.cs)
-- **Execution engine.** The amd64 engine decodes Linux userspace instructions and uses ahead-of-time (AOT) code or checked online dynamic translation (DynJIT) where available. The C# interpreter, managed IL blocks, fixed host arithmetic routines (HostMath) and frozen offline AOT artifacts remain available as reference or fallback paths. A system call hands control to the Linux kernel. The execution loop uses register state and bounded guest memory. It enters generated or precompiled host code through the execution engine. [Engine](https://github.com/iron-water/Chrix/blob/main/native/x64/Engine.cs) · [AOT bridge](https://github.com/iron-water/Chrix/blob/main/native/x64/Engine.Aot.cs) · [DynJIT](https://github.com/iron-water/Chrix/blob/main/tools/aot/aot_dynjit.h)
+- **Control plane (`chrixd`, P0)**: owns machine registry, capability handshake, `instanceId`/`expectedId` checks, single-use raw stream pipes, event log suffix, and both Docker facades (`product/Docker/`).
+- **Broker**: enforces host policy, owns disk overlays, 9P shares (anchored root handles with volume + 128-bit file ID), IPv4 port forwards, DPAPI `SecretVault` + selective TLS `SecretEgressProxy`, `HostComputeBridge`, `RangeImageStore`, `Capsule`, and live checkpoint/restore storage.
+- **Worker**: runs the adapted Linux kernel (built via Kbuild and packaged as a Windows x64 PE DLL) inside a zero-capability Windows AppContainer with Job limits. SMP uses real Windows threads with per-vCPU state; managed code accesses guest RAM solely through checked APIs (`AllowUnsafeBlocks=false`) on normal managed thread stacks, never via direct kernel→C# callbacks.
 
-The amd64 development package starts Chrix init as the guest's PID 1 by default. A regular Ubuntu boot with compatible assets can select systemd explicitly with `--init systemd`. [Guest init selection](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/native/x64/ubuntu-boot.c#L316-L319) · [Boot Ubuntu with systemd](https://github.com/iron-water/Chrix/wiki/Getting-Started#boot-ubuntu-with-systemd)
+## Private `virtio-vsock` port map (`native/g3/managed/Vsock.cs`)
 
-## State and boundary rules
+| Port | Role |
+| ---: | --- |
+| `4040` | Control & guest agent (`CHRXACT1` kernels restrict guest→host connect to init-ns `CAP_SYS_ADMIN`) |
+| `4041` | Authorized host commands |
+| `4042` | Bounded shared memory (`ShmStore`, JSON + `"CSHM"` 192 KiB binary frames) |
+| `4043` | Local compute bridge (`"CBIO"` 48 KiB streaming frames) |
+| `4044` | Wayland / XWayland display relay (`CWLD` v1) |
+| `4045` | Private Docker engine relay (`chrix-engine` HTTP/1.1 → guest `dockerd`) |
+| `4046` | Audio relay (`AUD1` v1 → Windows WASAPI) |
+| `4047` | Opt-in finite VirGL path |
 
-The amd64 native core owns the vCPU state, checked software MMU, translation lookaside buffer (TLB) and code-frame registry. Guest virtual addresses are translated through Linux page tables and checked for read, write and execute permissions against bounded physical RAM. Address-space and code-frame generations control reuse across mapping changes and self-modifying code. Each vCPU keeps its own handoff state, and the engine tracks shared physical frames across vCPUs. [Checked memory](https://github.com/iron-water/Chrix/blob/main/native/g2/managed/Memory.cs) · [Native execution tests](https://github.com/iron-water/Chrix/blob/main/tests/aot/test_native_core.py)
+## Execution core & kernel milestones
 
-The kernel enters on native Windows Fibers. Managed code runs on a normal managed thread stack. A P/Invoke returns on the thread and stack that entered it, and the kernel does not call managed code directly. The managed execution code accesses guest memory through checked APIs with C# unsafe blocks disabled. [Worker project](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/Chrix.Worker.csproj) · [Native handoff](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/Program.cs)
+The amd64 engine ([`native/x64/`](https://github.com/iron-water/Chrix/blob/main/native/x64/)) translates guest code into checked W^X host code via [`tools/aot/aot_dynjit.h`](https://github.com/iron-water/Chrix/blob/main/tools/aot/aot_dynjit.h) with a software MMU, frame-generation SMC checks, lazy XMM/YMM sync, shim-Fiber fast bridges, per-mm `chrix_tlb_gen` coherent ASIDs, and an optional broker cache ([`jitcache-broker.hpp`](https://github.com/iron-water/Chrix/blob/main/native/g3/jitcache-broker.hpp)). The C# interpreter, IL blocks, HostMath, and offline AOT remain available as fallbacks.
 
-`jit` selects the faster execution paths available to the active build and host. The amd64 path covers x86-64-v3 features such as AVX2, FMA, BMI and XSAVE on suitable hosts with a matching kernel. Older CPUs can expose a smaller guest feature set. A missing or incompatible translator can leave a legacy path active. Check the guest feature set and execution counters when reproducing a test. [AMD64 feature and ABI code](https://github.com/iron-water/Chrix/blob/main/native/x64/abi.py) · [AOT selection](https://github.com/iron-water/Chrix/blob/main/native/x64/Engine.Aot.cs)
+- **W0–W5 (unified native core)**: shared register/vCPU state, executable mapping hints, persistent translation cache, 64-bit physical RAM offsets (amd64 ceiling up to **8192 MiB**), and `KW_PARK` live checkpoint/fork/restore.
+- **P4–P5 engine & I/O optimizations**: packed FMA3/F16C/VGATHER/VEX AES-NI/AVX2 inlining, 14-slot XMM/YMM regcache, checked Slab-0 `REP MOVS/STOS`, 4c–8c SMP compile-lock/TLB relief, handle-relative 1 MiB 9P I/O, zero-LOH `virtio-blk` batching (`--disk-cache durable|unsafe`), event-driven RX doorbell wakeup, and whole-page `jitcache` batching.
+- **Kernel hardening & capabilities**: x86-64 `containers` profile (`cgroup v2`, namespaces, `OVERLAY_FS`, `VETH`/`BRIDGE`, `nftables`), **Landlock v11**, full BPF syscall verifier (no BPF JIT), fixed x86-64 `seccomp` ABI (`AUDIT_ARCH_X86_64`), gated `io_uring` (three-layer switch: compile-time `CHRIX_IO_URING`, boot `chrix.io_uring=`, sysctl; rejects `SQPOLL`/`NO_MMAP`/`IOPOLL`/`ZCRX`), `CHRXEVT1` bounded event batches, and `CHRXACT1` cgroup v2 task accounting.
 
-## W0–W5 execution-core milestones
+## P0–P8 product-layer map
 
-These milestones describe the execution-core changes included in `568690b`.
+| Item | Component | Key files |
+| --- | --- | --- |
+| **P0** | `chrixd` & Machine API v1 + SDKs | `product/Daemon/`, `api/machine-v1/`, `sdk/{dotnet,python,js,browser}/` |
+| **P1** | Live shares, ports & grants | `api/live-v1/`, `product/Live{Grants,Metadata,Ports}.cs`, `product/HotMachineStore.cs` |
+| **P2** | FuFuCode `provider-v1` extension | `api/provider-v1/`, `tests/provider-v1/` (runtime in FuFuCode `ext/chrix/`) |
+| **P3** | Docker Engine (`chrix-engine`) | `api/docker-v1/`, `product/Docker/Engine/` |
+| **P4** | Isolated Docker (`chrix`) | `product/Docker/Isolated/` |
+| **P5** | Desktop UI (`Chrix.Ui` & `Chrix.Desktop`) | `ui/Chrix.Ui/`, `ui/Chrix.Desktop/` |
+| **P6** | Wayland, XWayland, audio & VirGL | `api/{wayland,audio}-v1/`, `ui/Chrix.{Wayland,Audio}/`, `product/VirglRuntime.cs` |
+| **P7** | Events, budgets & deterministic replay | `api/events-v1/`, `product/Replay*.cs`, `native/g3/event-task.h`, `tests/telemetry/` |
+| **P8** | ARM64 parity layer | `native/g2/arm64/`, `product/HotMachineStore.cs` (machine `183`) |
 
-| Milestone | Implementation and scope |
-| --- | --- |
-| **W0 · Baseline** | Established workload measurements, retained reference engines and set differential and oracle-vector checks for later changes. [Benchmark fixture](https://github.com/iron-water/Chrix/blob/main/tests/npm-install/README.md) · [AMD64 execution tests](https://github.com/iron-water/Chrix/blob/main/tests/x64/Arithmetic.csproj) |
-| **W1 · Shared native state** | Unified amd64 register and vCPU state, permission-checked translation and physical code-frame tracking around the native core. Legacy execution paths remain available and are covered by regression tests. [Execution engine](https://github.com/iron-water/Chrix/blob/main/native/x64/Engine.Aot.cs) · [Native-core tests](https://github.com/iron-water/Chrix/blob/main/tests/aot/test_native_core.py) |
-| **W2 · Executable mapping hints** | Linux sends bounded mapping, protection and unmap hints to invalidate affected ranges or schedule translation. Permission, address-space and frame-generation checks still govern code reuse when a hint is absent or stale. [Kernel integration](https://github.com/iron-water/Chrix/blob/main/native/g3/smp-kernel.py) · [Hint handling](https://github.com/iron-water/Chrix/blob/main/tools/aot/aot_exec_hints.h) |
-| **W3 · Persistent translation cache** | Broker-side work collects misses and can build or persist reusable translations. Reuse is tied to the runtime build and vCPU shape, and executable pages are checked against their contents. Cache misses use the checked execution paths. [Broker cache](https://github.com/iron-water/Chrix/blob/main/native/g3/jitcache-broker.hpp) · [Cache format](https://github.com/iron-water/Chrix/blob/main/tools/aot/aot_jitcache.h) |
-| **W4 · 64-bit physical addresses** | Raised the amd64 RAM ceiling from 1536 MiB to 8192 MiB using 64-bit physical offsets and lengths. Host commit and residency admission still apply. ARM64 keeps its 1536 MiB ceiling. [Memory access](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/native/g2/managed/Memory.cs#L20-L27) · [RAM admission](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Admission.cs#L24-L31) |
-| **W5 · Live machine** | Added amd64 checkpoints and recovery in a fresh Worker. The Linux `KW_PARK` boundary and quiescent devices allow guest task state to survive checkpoint, fork and restore. See [Live Machine](https://github.com/iron-water/Chrix/wiki/Live-Machine). [Checkpoint store](https://github.com/iron-water/Chrix/blob/main/product/HotMachineStore.cs) |
+## ARM64 & Wasm boundaries
 
-Translation-rule development can use formal artifacts alongside differential tests and fixed oracle vectors. The runtime runs the selected translation logic without a solver process. [AOT sources](https://github.com/iron-water/Chrix/blob/main/tools/aot/chrix_aot.py)
-
-## ARM64, Wasm and SDK boundaries
-
-- **ARM64 on Windows x64** uses the maintained managed engine and separate ARM64 guest kernel and root assets. Begin with the cold-boot and cold-disk lifecycle for Ubuntu, Alpine or Debian. [ARM64 engine](https://github.com/iron-water/Chrix/blob/main/native/g2/arm64/Arm64Vm.cs) · [Software tests](https://github.com/iron-water/Chrix/blob/main/tests/software/README.md)
-- **Wasm in a browser or portable Node** uses a separate Linux kernel build and ARM64 instruction interpreter. Browser state is scoped to the origin and browser profile via OPFS. The portable Node path uses its own local storage. Each has a restore workflow within that backend and compatible assets. [Browser SDK](https://github.com/iron-water/Chrix/blob/main/sdk/browser/README.md) · [Portable Node SDK](https://github.com/iron-water/Chrix/blob/main/sdk/js/README.md)
-- **Windows SDK clients** call the Windows CLI and broker. The Python and Node adapters provide program execution and file operations. [FuFuCode Integration](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration) uses the native live CLI for workspace operations. [Python SDK](https://github.com/iron-water/Chrix/blob/main/sdk/python/README.md) · [Windows Node SDK](https://github.com/iron-water/Chrix/blob/main/sdk/js/README.md)
+- **ARM64 on Windows x64** runs the maintained managed engine with separate ARM64 assets and PE kernel (`worker/chrix-kernel.dll`, machine `183`), now with live recovery, both Docker endpoints, and `provider-v1` parity (no performance-parity target; Windows on Arm host unsupported).
+- **Wasm (Browser & portable Node)** runs a separate ARM64 Wasm kernel and interpreter using OPFS/local storage and its own snapshot format, answering `initialize({major:1})` with the Wasm capability subset.

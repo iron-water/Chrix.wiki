@@ -1,79 +1,46 @@
-# FuFuCode 集成
+# FuFuCode 接入
 
-[English](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration) · [中文首页](https://github.com/iron-water/Chrix/wiki/Home-zh-CN) · [仓库主页](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md) · [下一页 · 架构](https://github.com/iron-water/Chrix/wiki/Architecture-zh-CN)
+[English](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration) · [Wiki 首页](https://github.com/iron-water/Chrix/wiki/Home-zh-CN) · [仓库](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md) · [下一页 · 架构详解](https://github.com/iron-water/Chrix/wiki/Architecture-zh-CN)
 
-Chrix 提供可选适配器源码，可接入单独的 FuFuCode 工作树。适配器使用 FuFuCode 公开的工作区和命令契约，通过 Chrix CLI 操作 amd64 客体。工作区流程需要兼容的 FuFuCode 宿主构建、配套的 Chrix 运行包、可用的客体工作区挂载后端和客体 Git。[Host 接入](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Host/README.md) · [Workspace 契约](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Workspace/README.md)
+自 P2（`7ee3e8d`）起，早期仓库内的补丁模板（`integrations/FuFuCode/`）已**移除**，改为通用的 [`provider-v1`](https://github.com/iron-water/Chrix/blob/main/api/provider-v1/README.md) 扩展契约。Chrix 适配器现位于 FuFuCode 宿主仓的 `ext/chrix/` 目录，并通过 [`Chrix.Sdk`](https://github.com/iron-water/Chrix/blob/main/sdk/dotnet/README.md)（Machine API v1）与 `chrixd` 通信。
 
-| 适配器 | 职责 |
-| --- | --- |
-| **Workspace** | 提供 `chrix` 工作区分叉 provider。创建和复用已安装依赖的客体基线，从基线恢复任务视图，并提供历史和客体侧 `GitCandidate` API。[分叉 provider](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Workspace/Chrix.FuFuCode/ChrixWorkspaceForkProvider.cs) |
-| **Shell** | 通过 `chrix live exec` 和 `chrix live cancel` 实现 `ISandboxExecutionService` 与 `ICommandProcess`，保留 stdout、stderr 及客体命令的退出结果。[Shell 契约](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Shell/README.md) |
-| **Host** | 提供注册源码、模板和按调用解析的命令 provider。符合条件的 Chrix 托管视图通过客体 shell 运行 `run_command`。[Host 注册](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Host/Chrix.FuFuCode.Host/ChrixHostIntegration.cs) |
+## 架构与扩展边界
 
-## 应用 Host 适配器
+- **按会话选择执行 provider**：FuFuCode 从 `ext/chrix/` 以集合槽位加载 `IWorkspaceForkProvider`（`Name = "chrix"`）与 `ISessionSandboxExecutionService`（`ProviderId = "chrix"`）。未绑定会话保持原有宿主执行器；已绑定会话通过 `[guestShell, "-c", originalCommand]` 把 `run_command` 路由到固定客体实例，当绑定过期、卸载或不可用时**失败关闭**（绝不回落至宿主）。
+- **实例身份守卫**：所有绑定操作均传 `expectedId`（`Machine.instanceId`），防止同名删除重建竞态（冲突返 `-32005`）。
+- **工作区投影（非 9P 共享）**：客体工作树为权威真源，`fs.mount` 将 `guestRoot` 投影到宿主受管 NTFS `ViewRoot`（ProjFS 或 CloudFiles），双端身份核验通过后才置 `Ready`，支持检查点、恢复与客体侧 `GitCandidate` 枚举。
+- **共享管理界面**：FuFuCode 工作区页面嵌入 [`ui/Chrix.Ui`](https://github.com/iron-water/Chrix/blob/main/ui/Chrix.Ui/README.md) 同款 `ChrixManagementView` 并接入 `IChrixWorkspacePolicy`（且 `audio = null`，扩展不可触达独立桌面端音频接口）。
+- **非 Windows 宿主**：直接报告 Chrix provider 不可用，不触发 `Chrix.Sdk`。
 
-在 Chrix 源码根目录，将 `$fuFuRoot` 指向兼容的 FuFuCode 工作树。`status` 和 `apply --dry-run` 检查锚点与应用状态。`apply` 复制三组适配器源码并插入五段带标记的模板。锚点缺失或重复时，脚本会报错并停止。应用后重新构建该 FuFuCode 宿主。[应用脚本](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Host/apply_fufucode.py) · [注册点和回退契约](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Host/README.md)
+## 锁注册表键（默认全为 `Free`）
 
-```powershell
-$fuFuRoot = 'C:\src\FuFuCode'
-python -B -u integrations/FuFuCode/Host/apply_fufucode.py status --fufucode $fuFuRoot
-python -B -u integrations/FuFuCode/Host/apply_fufucode.py apply --dry-run --fufucode $fuFuRoot
-```
+[`api/provider-v1/contract.json`](https://github.com/iron-water/Chrix/blob/main/api/provider-v1/contract.json) 声明 **21 个锁键**，由 FuFuCode 现有锁存储（全局/项目/会话层）统一治理：
 
-先检查试运行结果，保存已有改动。下两条命令会**修改并构建独立的 FuFuCode 工作树**。
+- **机器参数**：`chrix.machine.arch`、`chrix.machine.cpus`、`chrix.machine.image`、`chrix.machine.live`、`chrix.machine.ramMiB`
+- **资源与授权**：`chrix.shares`、`chrix.ports`、`chrix.network.egress`、`chrix.hostCommands`、`chrix.sharedMemory`、`chrix.computeBridge`
+- **事件与预算**：`chrix.events.enabled`、`chrix.events.writePrefixes`、`chrix.events.retentionSeconds`、`chrix.budget.cpuTimeNs`、`chrix.budget.memoryBytes`、`chrix.budget.retiredInstructions`、`chrix.budget.diskWriteBytes`、`chrix.budget.networkRxBytes`、`chrix.budget.networkTxBytes`、`chrix.budget.onExceed`
 
-```powershell
-python -B -u integrations/FuFuCode/Host/apply_fufucode.py apply --fufucode $fuFuRoot
-dotnet build (Join-Path $fuFuRoot 'src/FuFuCode.Daemon/FuFuCode.Daemon.csproj') -c Release
-```
+守护服务引导与端点、提权/WinTun/密钥材料、原始授权定义、Docker context、图形/剪贴板/音频以及整机回放控制均**不纳入**智能体可改设置。
 
-用 `python -B -u integrations/FuFuCode/Host/apply_fufucode.py revert --fufucode $fuFuRoot` 移除脚本管理的插入块和已复制适配器文件。[回退实现](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Host/apply_fufucode.py)
+## 在 Chrix Terminal 内运行 FuFuCode FUI
 
-## 显式启用并选择 provider
+除 `provider-v1` 外，[`tools/chrix-terminal.ps1`](https://github.com/iron-water/Chrix/blob/main/tools/chrix-terminal.ps1) 还支持通过 Windows Terminal ConPTY 直接运行 Linux `.NET 11` 版 `fui` + `FumoHost`：
 
-集成默认关闭。在启动已接入 FuFuCode 宿主的进程环境中设置以下变量。`FUFUCODE_CHRIX` 接受 `1`、`true`、`on`、`yes`。`CHRIX_EXE` 可以是 `chrix.exe` 或 `chrix.dll` 的路径，缺省时使用 `PATH` 上的 `chrix`。`CHRIX_HOME` 透传给 Chrix CLI 以选择环境数据目录。[工作区环境选项](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/integrations/FuFuCode/Workspace/Chrix.FuFuCode/ChrixWorkspaceOptions.cs#L12-L54)
+- **Magpie 网关脱敏同步**：读取 `%LOCALAPPDATA%\FuFuCode\chrix-magpie-sync.json`（缺失时回退 `settings.json` 中的 `Magpie` 段），剥离密钥与模型选择并将回环地址重写为 `host.chrix.internal`，以 `0600` 原子合入客体 `~/.local/share/FuFuCode/settings.json` 且保留客体自选模型（`-NoMagpieSync` 关闭）。
+- **`linux-x64` FUI 自动增量同步**：比对客体 `/opt/fufucode-fui/.current` 与宿主 `C:\CustomPrograms\FuFuCode\fui-linux\current.txt`（可用 `-FuiLinuxRoot` / `CHRIX_FUI_LINUX_ROOT` 覆写或 `-NoFuiSync` 关闭）。版本一致零传输直接跳过；不一致时经 `chrix upload` 传 `.tar.gz` 并原子切换 `/opt/fufucode-fui/current` 与 `/usr/local/bin/{fui,FumoHost}`，保留上一版本供回滚。
+
+## 契约与端到端验证
 
 ```powershell
-$env:FUFUCODE_CHRIX = '1'
-$env:CHRIX_EXE = 'C:\chrix-runtime\chrix.exe'
-$env:CHRIX_HOME = 'C:\chrix-data\fufucode'
+# 离线契约与线形就绪校验
+python -B api/provider-v1/check_contract.py --require-wire-readiness
+
+# FuFuCode provider 端到端测试（amd64 / arm64）
+python -B -u tests/provider-v1/e2e/run.py --bundle $bundle --arch amd64
+python -B -u tests/provider-v1/e2e/run.py --bundle $bundle --arch arm64 --manifest $arm64GitManifest
+
+# ConPTY 终端启动 + Magpie / FUI 自动同步测试
+python -B -u tests/linux-apps/f04_fui_launch_test.py --runtime $rt --assets $assets
 ```
 
-在项目的 `.fumo/workspace.json` 中选择 `chrix` provider，保留已有的其他工作区配置。接着通过该 provider 创建并打开 FuFuCode 工作区视图。只有以登记过的 Chrix 视图根或其子目录为工作区的会话使用客体命令路由。直接打开 Windows 检出目录及使用其他 provider 的会话走 FuFuCode 普通命令路径。[视图识别](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/integrations/FuFuCode/Host/Chrix.FuFuCode.Host/ChrixHostIntegration.cs#L63-L89)
-
-```json
-{
-  "provider": "chrix"
-}
-```
-
-<a name="workspace-and-command-behavior"></a>
-
-## 工作区与命令行为
-
-1. **基线**按仓库、提交、依赖配置、安装命令与客体路径建键。首次创建时将 Git bundle 上传到客体，检出目标提交，执行项目配置的依赖安装，生成 `baseline` 检查点后关机。命中时复用该标签。客体维护独立的 Git 检出和覆盖盘，基线流程不需要授权 9P 共享。依赖必须能在所用镜像和能力配置内安装。[基线实现](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Workspace/Chrix.FuFuCode/ChrixBaselines.cs)
-2. **任务视图**从基线的检查点恢复到独立子环境，再将客体目录投影到宿主视图根。客体根优先取 `FUFUCODE_CHRIX_GUEST_ROOT`，其次取 CLI 返回的 `root`，最后使用 `/root/workspace`。[工作区生命周期](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Workspace/Chrix.FuFuCode/ChrixWorkspaceForkProvider.cs) · [客体根优先级](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/integrations/FuFuCode/Workspace/Chrix.FuFuCode/ChrixWorkspaceOptions.cs#L38-L54)
-3. **命令**将宿主视图内的 cwd 映射到客体工作区，把命令文本作为客体 shell 的 `-c` 单个参数。默认用 `/bin/sh`，或使用 `FUFUCODE_CHRIX_GUEST_SHELL` 指定的客体绝对路径。显式 `sh`、`bash` 选择对应 Linux 程序。已识别的 Chrix 视图若有绑定缺失、cwd 越界或指定 `pwsh`、`powershell`、`cmd`、`git-bash` 等宿主 shell，命令直接报错，宿主不会代为执行。[命令路由](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Host/Chrix.FuFuCode.Host/ChrixGuestCommandProvider.cs)
-4. **取消和输入**通过活动执行 ID 调用 `live cancel`，由客体代理终止进程组。取消未确认时适配器返回错误。单次客体调用上限 120 秒，允许最多 64 个参数，单参数至多 4095 UTF-8 字节，argv 元数据上限 12 KiB。Shell 适配器使用空 stdin 与客体命令环境，stdout 和 stderr 分开返回。[Shell 行为](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Shell/README.md) · [参数边界](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/GuestProgram.cs#L11-L20)
-
-`ChrixWorkspaceHistory` 提供检查点和恢复，`ChrixWorkspaceView` 在客体生成包含基础提交、二进制补丁与变更文件列表的 `GitCandidate`。调用方需要显式接入这些 API。当前 Host 模板已接线工作区分叉注册和命令路由，FuFuCode 默认时间线和发布路径的接线仍待完成。[Workspace API](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Workspace/README.md) · [Host 集成限制](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Host/README.md)
-
-<a name="build-and-verify-the-adapters"></a>
-
-## 构建与验证
-
-Workspace 和 Host 工程需要兼容的 FuFuCode 源码。默认查找相邻工作树，也可用 MSBuild 的 `FuFuCodeRoot` 属性指定。下列设置将该路径传给直接构建及 Python 测试运行器启动的 MSBuild 进程。Shell 和 Host 测试使用假 Chrix CLI。Workspace 测试也有使用真实运行包、挂载及客体命令的 `--live` 工作流。[Workspace 测试工程](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Workspace/Chrix.FuFuCode.Tests/Chrix.FuFuCode.Tests.csproj) · [Host 工程](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Host/Chrix.FuFuCode.Host/Chrix.FuFuCode.Host.csproj) · [真实工作区回归](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Workspace/Chrix.FuFuCode.Tests/RealWorkflow.cs)
-
-```powershell
-$env:FuFuCodeRoot = $fuFuRoot
-$workspaceTests = 'integrations/FuFuCode/Workspace/Chrix.FuFuCode.Tests/Chrix.FuFuCode.Tests.csproj'
-dotnet build $workspaceTests -c Release
-dotnet run --project $workspaceTests -c Release --no-build
-dotnet build integrations/FuFuCode/Host/Chrix.FuFuCode.Host/Chrix.FuFuCode.Host.csproj -c Release
-python -B -u integrations/FuFuCode/Shell/tests/run_tests.py
-python -B -u integrations/FuFuCode/Host/tests/run_tests.py
-```
-
-运行真实 Workspace 示例时，将 `CHRIX_EXE` 指向准备好的 Chrix 运行包中的 `chrix.exe`，使用独立的 `CHRIX_HOME`，并在构建后执行 `dotnet run --project $workspaceTests -c Release --no-build -- --live`。
-
-本机记录显示 Workspace 23 项、Shell 18 项、Host 5 项通过。单独的 Workspace 双任务实测覆盖同一基线复用、挂载、检查点、恢复与客体 `GitCandidate`。Host 模板已在兼容的 FuFuCode 工作树编译通过。完整的 FuFuCode 宿主 `run_command` 到真实客体入口仍待端到端复验。[Workspace 实测入口](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Workspace/Chrix.FuFuCode.Tests/RealWorkflow.cs) · [Host 测试范围](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Host/README.md)
+`rc14p` 本机验收已在真实 `FumoHost` 上跑通 **amd64 与 ARM64 双架构**（分支创建、140 文件枚举与末页回读、绑定客体路由、未绑定宿主路由、CPU 锁拦截、卸载失败关闭、微内核 11 项、补充向量 9 项与派发前取消连续 12 次）。ARM64 最小镜像需配合 [`tests/provider-v1/e2e/arm64_git.py`](https://github.com/iron-water/Chrix/blob/main/tests/provider-v1/e2e/arm64_git.py) 构建的 Git 模板。

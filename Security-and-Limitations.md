@@ -2,38 +2,38 @@
 
 [简体中文](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations-zh-CN) · [Wiki home](https://github.com/iron-water/Chrix/wiki/Home) · [Repository](https://github.com/iron-water/Chrix/blob/main/README.md) · [Next · FAQ](https://github.com/iron-water/Chrix/wiki/FAQ)
 
-**Chrix at `568690b` is for trusted local development workloads.** The project treats the Worker as an untrusted component at the broker boundary and uses Windows process isolation as defense in depth. An independent review of the current build and its full set of boundaries is still open. Public workloads and use as a hostile-code containment service are outside the supported scope. [Repository README](https://github.com/iron-water/Chrix/blob/main/README.md)
+**Chrix at `7ee3e8d` (`rc14`/`rc14p`) is for trusted local development workloads.** The Worker is treated as untrusted at the Broker boundary using Windows AppContainer isolation as defense in depth. Formal independent security review remains open; do not deploy Chrix as a hostile-code containment boundary or public multi-tenant service.
 
-## Host access and execution
+## Security boundaries
 
-| Boundary | Controls in the current design |
+| Boundary | Controls |
 | --- | --- |
-| Worker process | The native launcher uses a zero-capability Windows AppContainer, Job limits and an explicit set of host resources. The broker and the Worker have distinct roles and lifetimes. [Worker isolation](https://github.com/iron-water/Chrix/blob/main/native/g3/isolated-process.cpp) · [Runtime ownership](https://github.com/iron-water/Chrix/blob/main/native/g3/runtime-owner.cpp) |
-| Broker, files and network | Local control identifies the environment instance. Host I/O is mediated by the broker, with separate policies for host directory grants, mode, network access and forwards. The example `restricted --offline` guest begins with none of these grants. [Environment policy](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Workspace.cs#L23-L75) · [Broker](https://github.com/iron-water/Chrix/blob/main/product/Broker.cs) |
-| Guest memory and generated code | The software MMU checks bounds, access permissions and generations. Online translation follows W^X. The runtime makes a generated code page read-only and executable before entering it. C# guest access uses checked APIs and runs on managed stacks. [Checked memory](https://github.com/iron-water/Chrix/blob/main/native/g2/managed/Memory.cs) · [DynJIT](https://github.com/iron-water/Chrix/blob/main/tools/aot/aot_dynjit.h) |
-| Virtual devices | The Worker validates queue geometry, descriptor ranges and ownership before processing device I/O. Checkpoint capture waits for active DMA and vCPUs to reach a quiescent point. [Virtio](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/Virtio.cs) · [Worker live state](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/HotState.cs) |
-| Agent tools | Local calls and scoped MCP operations use the broker control plane. FuFuCode guest command routing is opt-in and applies to a Chrix-managed view. A guest-directed command with an invalid binding or path fails at that boundary. [MCP entry](https://github.com/iron-water/Chrix/blob/main/product/Mcp.cs) · [FuFuCode host adapter](https://github.com/iron-water/Chrix/blob/main/integrations/FuFuCode/Host/Chrix.FuFuCode.Host/ChrixHostIntegration.cs) |
-
-`restricted` limits host capabilities and can use an explicitly configured read-only share. Omitting the profile selects `trusted`, which enables networking unless `--offline` is set. The profile names describe the configured grants. Both profiles are for trusted workloads today. Live capture and restore impose additional constraints on shares, forwards and host grants. [Profile rules](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Workspace.cs#L43-L45) · [Live admission](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Workspace.cs#L111-L136)
+| **`chrixd` control & Docker pipes** | Non-elevated session required; explicit protected DACL (`CurrentUserOnly`), byte-mode JSON-RPC pipes (`chrix-<SID>`), `instanceId`/`expectedId` optimistic concurrency, and separate Docker pipes (`chrix-engine-<SID>`, `chrix-docker-<SID>`) that never alter `docker_engine`. |
+| **Worker process** | Zero-capability Windows AppContainer + Job object limits; distinct lifetime from `chrixd` and Broker. |
+| **Managed code & guest memory** | `AllowUnsafeBlocks=false` (no C# `unsafe` pointers into guest RAM); managed code runs only on normal managed thread stacks (no kernel→C# callbacks); DynJIT enforces strict W^X (writable during emit, read-only+executable on publish). |
+| **Shares, ports & grants** | Explicit opt-in only; `restricted --offline` starts with zero shares, network, or forwards. 9P re-verifies volume serial + 128-bit file ID and rejects escaping symlinks. Wildcard listeners (`0.0.0.0`/`*`) are rejected; non-loopback or privileged ports require explicit opt-in. |
+| **Secrets & egress proxy** | `SecretVault` stores secrets via Windows DPAPI (`CurrentUser`, explicit ACL). `SecretEgressProxy` keeps secrets in Broker memory only, selectively terminates TLS for secret rules, blocks SSRF/link-local/DNS-rebinding, and disables auto-redirect. |
+| **Kernel-level isolation** | Landlock v11, BPF syscall verifier (no BPF JIT), fixed x86-64 `seccomp` ABI, three-layer gated `io_uring` (rejects `SQPOLL`/`NO_MMAP`/`IOPOLL`/`ZCRX`), and `CHRXACT1` restricting guest→host `vsock 4040` to init-ns `CAP_SYS_ADMIN`. |
+| **Display, audio & compute** | Default-off per-run leases (`vsock 4044`, `4046`, `4047`, `4043`); Wayland uses checked chunked pixel copy (no full guest RAM mapping); clipboard is opt-in UTF-8 text only; `Chrix.Ui` passes `audio = null` to extensions. |
+| **Events & task budgets** | Kernel events are off by default and redacted before queuing; task budgets enforce cgroup v2 `freeze`/`kill` and reject unattributable block/net task metrics (`-32003`). |
+| **Audit sandbox** | Local-only offline read-only sandbox ([`AuditSandbox.cs`](https://github.com/iron-water/Chrix/blob/main/product/AuditSandbox.cs)) validated on trusted synthetic samples only (pending formal O1 sign-off before external untrusted input). |
 
 ## Checkpoint data
 
-A live checkpoint holds guest memory, writable kernel state and a disk overlay, all of which can contain credentials or private data. Keep the checkpoint files within the trusted local account and protect any diagnostic copies. The metadata seal uses Windows DPAPI bound to the user and covers the metadata digest. The seal does not encrypt the RAM, kernel, device or disk files. Their SHA-256 digests, exact lengths and identities are checked when they are opened for restore. [Checkpoint storage and validation](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/HotMachineStore.cs#L14-L70)
-
-Native restore requires the original environment identity and matching root, initramfs, kernel and shim builds and CPU and RAM shape. The restored Worker gets a fresh resource binding and a restricted child environment. Old Fiber stacks, handles, CLR objects, JIT process memory and TCP stream continuity are outside the checkpoint contract. [Worker restore preparation](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/HotMachineStore.cs#L139-L160) · [Child environment policy](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Branching.cs#L1092-L1117) · [Live Machine](https://github.com/iron-water/Chrix/wiki/Live-Machine#what-resumes)
+Live checkpoints contain guest RAM, writable kernel state, and disk overlay bytes — all potentially sensitive. Metadata JSON is sealed with Windows DPAPI bound to the current user (integrity/binding, **not** encryption of the raw RAM/kernel/disk banks). Every bank is checked by exact length and SHA-256 against the matched runtime and architecture on open. Keep checkpoints within the trusted local account and never publish raw diagnostic dumps.
 
 ## Open gates
 
-| Gate | Remaining work |
+| Gate / finding | Status |
 | --- | --- |
-| **G5 performance acceptance** | Complete the formal workload matrix using matching fixtures, repeatable cold and warm conditions, paired measurements and correctness checks. Existing local results cover specific scenarios. |
-| **Clean Windows acceptance** | Validate a prepared runtime on a clean Windows x64 system without virtualization support under a normal user account. Cover offline startup, workload execution, shutdown and cleanup. |
-| **Independent security review** | Review the exact runtime and policies after feature and performance work has settled. Broker authorization, process isolation, translation, device concurrency, file and network grants, and malformed state handling are in scope. |
-| **Dependency, license and redistribution review** | Review the exact binaries, guest distributions, runtime packs, dependencies, notices and corresponding source before public redistribution. |
-| **ARM64 live restore** | ARM64 guests use the existing cold-disk workflow. The native live machine contract applies to amd64. |
+| **Docker Desktop live coexistence (G5)** | **Open.** The test host had no Docker Desktop process, service, pipe, or `desktop-linux` context. Re-test via `tests/oci/amd64/integration.py --smoke --require-desktop`. |
+| **`rc14p` initial replay RAM mismatch (G8)** | **Open.** First `rc14p-whole` replay failed on final guest RAM digest (boundary, retired instructions, and virtual time matched). Twenty subsequent replays across 4 new recordings passed, and a 12-round diagnostic saw no mismatch; root cause remains unconfirmed. |
+| **Formal G5 performance qualification** | **Open.** Local `rc14` and `568690b` runs cover specific scenarios only. |
+| **Clean Windows acceptance** | **Open.** Full clean-host validation with hardware virtualization disabled under a standard account remains pending ([`tests/clean-host/checks.md`](https://github.com/iron-water/Chrix/blob/main/tests/clean-host/checks.md)). |
+| **Independent security review** | **Open.** Deferred until feature and performance baselines settle. |
+| **Dependency, license & redistribution review** | **Open.** Required before redistributing complete binary bundles and guest images. |
+| **Known capability boundaries** | Wayland pixel export uses checked copies (not zero-copy yet); task-level block/net attribution is unavailable; ARM64 guest GUI is untested; Windows on Arm host is unsupported; VirGL is limited opt-in only. |
 
-[Repository README](https://github.com/iron-water/Chrix/blob/main/README.md)
+## License
 
-## Source and package terms
-
-The root `APACHE2.0NC-1.0` license includes an Anthropic exclusion in section 10. Consult the repository's license files and the notices and SPDX identifiers on the files you use. The adapted Linux kernel, derived code, guest distribution packages and separate third-party tools carry their own applicable terms. The public source tree and a locally assembled development package have different contents. A formal release and redistribution review for a complete package remain pending. [LICENSE](https://github.com/iron-water/Chrix/blob/main/LICENSE) · [COPYING](https://github.com/iron-water/Chrix/blob/main/COPYING) · [AArch64 provenance](https://github.com/iron-water/Chrix/blob/main/native/g2/NOTICE.md) · [Bundle inputs and notices](https://github.com/iron-water/Chrix/blob/main/tests/public-build/inputs.md)
+The repository root [`LICENSE`](https://github.com/iron-water/Chrix/blob/main/LICENSE) is custom **`APACHE2.0NC-1.0`**, which includes an Anthropic exclusion in section 10. Consult per-file SPDX identifiers, [`COPYING`](https://github.com/iron-water/Chrix/blob/main/COPYING) (GPLv2 where applicable), [`native/g2/NOTICE.md`](https://github.com/iron-water/Chrix/blob/main/native/g2/NOTICE.md), and third-party notices for assembled bundles and guest images.

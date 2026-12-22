@@ -2,70 +2,76 @@
 
 [简体中文](https://github.com/iron-water/Chrix/wiki/Build-and-Test-zh-CN) · [Wiki home](https://github.com/iron-water/Chrix/wiki/Home) · [Repository](https://github.com/iron-water/Chrix/blob/main/README.md) · [Next · Performance](https://github.com/iron-water/Chrix/wiki/Performance)
 
-Run the commands on this page from the Chrix source root. The reference source for these examples is `568690b`. Use `git rev-parse --short=7 HEAD` to record the version you build.
+Run commands from the Chrix repository root on Windows x64. Reference baseline: [`7ee3e8d`](https://github.com/iron-water/Chrix/commit/7ee3e8d434ef9e6a85d0c55ae6114a29608833ba).
 
-## Build the CLI and Worker
+## Toolchains & inputs
 
-| Tool or input | Role |
+| Tool / input | Role |
 | --- | --- |
-| .NET SDK `11.0.100` | The pinned baseline in `global.json`. The CLI and Worker target `net11.0` and x64. [SDK pin](https://github.com/iron-water/Chrix/blob/main/global.json) |
-| MSVC x64, Windows SDK and PowerShell | Build the native launcher, Worker shim and support DLLs. The native source uses C17 and C++20. [Native build script](https://github.com/iron-water/Chrix/blob/main/native/g3/build.ps1) |
-| Python | Run build, asset and test scripts. The offline bundle input contract requires Python 3.11 or newer. [Bundle inputs](https://github.com/iron-water/Chrix/blob/main/tests/public-build/inputs.md) |
-| Go `1.27.0` | Build the optional network helper. An offline build needs the matching Go module cache. [Module manifest](https://github.com/iron-water/Chrix/blob/main/native/g3/net/go.mod) |
-| Prepared kernel and image inputs | An amd64 guest boot requires a matching kernel DLL, initramfs, root filesystem and blank ext4 overlay. Start with the kernel and image recipes below. |
+| **.NET SDK `11.0.100`** | Pinned in [`global.json`](https://github.com/iron-water/Chrix/blob/main/global.json). Targets `net11.0` x64. |
+| **MSVC x64 & Windows SDK** | Native launcher, Worker shim, and support DLLs (C17 / C++20). |
+| **Go `1.27.0`** | Optional network helper (`native/g3/net/go.mod`). Offline builds need the local Go module cache. |
+| **Python 3.11+** | Contract checks, asset builders, and test runners. |
+| **Avalonia `12.1.3`** | NuGet dependency for `Chrix.Ui` and `Chrix.Desktop` (local cache for offline builds). |
+| **Kernel & image inputs** | Booting Linux requires matched PE guest kernel DLL(s), initramfs, root image, and blank ext4 overlay. |
 
-Build the managed products and check that the CLI reports its command surface. These commands work before guest image preparation. [Product project](https://github.com/iron-water/Chrix/blob/main/product/Chrix.csproj) · [Worker project](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/Chrix.Worker.csproj)
+## Build without guest assets
 
 ```powershell
 dotnet build product/Chrix.csproj -c Release
 dotnet build native/g3/managed/Chrix.Worker.csproj -c Release
-dotnet run --project product/Chrix.csproj -c Release --no-build -- --help
-```
-
-## Assemble a bootable development runtime
-
-1. Prepare the pinned Linux source and the Kbuild/LLVM build environment. With those inputs in place, `CHRIX_ISA=amd64 bash tools/chrix-kernel.sh /path/to/kernel-output` produces the amd64 guest PE kernel, kernel config and build input record. An existing Linux builder or WSL environment is suitable for build work. The resulting Windows runtime starts independently of that build environment. [Kernel build entry](https://github.com/iron-water/Chrix/blob/main/tools/chrix-kernel.sh)
-2. Prepare the amd64 asset set and its `manifest.json`. The Ubuntu builder takes a verified, matching Ubuntu cloud root and Linux build tools. Its manifest binds the initramfs, root image and blank overlay to their digests. The Alpine builder is a separate input path. The standard amd64 development package boots with Chrix init. A compatible Ubuntu asset set can boot systemd when you select `--init systemd`. [Ubuntu asset builder](https://github.com/iron-water/Chrix/blob/main/tools/chrix-ubuntu-amd64.py) · [Alpine asset builder](https://github.com/iron-water/Chrix/blob/main/tools/chrix-amd64-alpine.py)
-3. Assemble into a new runtime directory from a Windows x64 toolchain shell. In the example below, replace the two input paths with your prepared kernel and amd64 manifest. The assembler builds the launcher and native components, places the guest kernel under `x64/`, and copies the matching image files under `assets/amd64/`. `-RequireComplete` makes missing required components an error. The default DynJIT build needs Windows `clang.exe` and `lld-link.exe`. Supply both via `-WindowsToolchain` or use `-AotDll` with a matching prebuilt translator. Add `-WithNetwork` only if you need the network helper and have its Go inputs. [Runtime assembler](https://github.com/iron-water/Chrix/blob/main/tools/chrix-build.ps1)
-
-```powershell
-$kernelDll = 'C:\chrix-inputs\x64\chrix-kernel.dll'
-$amd64Manifest = 'C:\chrix-inputs\amd64\manifest.json'
-.\tools\chrix-build.ps1 -Out '.work/runtime-amd64' `
-  -Kernel $kernelDll -Assets $amd64Manifest -RequireComplete
-```
-
-The assembled development directory uses the Windows x64 .NET 11 runtime. Keep the matching `chrix-aot.json` with the translator DLL.
-
-For self-contained offline development bundles, `tools/chrix-bundle.ps1` assembles from a prepared input tree and local NuGet and Go caches. Its input list includes the per-kernel provenance records and third-party notices. Use the verification command in that contract to check inventory and artifact identity. [Offline bundle input specification](https://github.com/iron-water/Chrix/blob/main/tests/public-build/inputs.md) · [Bundle assembler](https://github.com/iron-water/Chrix/blob/main/tools/chrix-bundle.ps1)
-
-## Choose focused checks
-
-The engineering checkout provides `python -B -u tools/verify.py fast --build` for the static boundary scan and the two main Release builds. `python -B -u tools/verify.py docs` and `pwsh docs/check-docs.ps1` check engineering documentation. These guards use the local `docs/` tree and its baseline input file. In a source-only clone, use the direct build commands above and the tracked test entry points below. [Verification script](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/tools/verify.py#L129-L184)
-
-For amd64 engine checks, set `CHRIX_TEST_DYNJIT` to the matching DLL with its build sidecar alongside it. Without this variable the DLL-backed tests can skip. The RAM harness unit tests can run without booting a guest. [Native-core tests](https://github.com/iron-water/Chrix/blob/main/tests/aot/test_native_core.py) · [High-address ABI regression](https://github.com/iron-water/Chrix/blob/main/tests/aot/test_high_ram_abi2.py) · [RAM harness tests](https://github.com/iron-water/Chrix/blob/main/tests/software/test_native_ram.py)
-
-```powershell
-$env:CHRIX_TEST_DYNJIT = (Resolve-Path '.work/runtime-amd64/x64/chrix-aot.dll').Path
-python -B -m unittest tests.aot.test_native_core tests.aot.test_high_ram_abi2 -v
-python -B -u tests/software/test_native_ram.py
-```
-
-The live black-box tests require a complete amd64 runtime with matching Ubuntu assets. The busy-fork case also needs guest Python 3. `$cli` points to the built `chrix.exe`. The tests create isolated homes and clean up their own guest environments. The codec test exercises the versioned state format without booting Linux. [Live lifecycle test](https://github.com/iron-water/Chrix/blob/main/tests/live/live_machine_test.py) · [Busy-fork test](https://github.com/iron-water/Chrix/blob/main/tests/live/busy_fork.py) · [Codec tests](https://github.com/iron-water/Chrix/blob/main/tests/live/codec/HotSnapshotCodec.Tests.csproj)
-
-```powershell
-$cli = (Resolve-Path '.work/runtime-amd64/chrix.exe').Path
-python -B -u tests/live/live_machine_test.py --cli $cli
-python -B -u tests/live/busy_fork.py --cli $cli --out .work/wiki-busy-fork.json
+dotnet build sdk/dotnet/Chrix.Sdk.csproj -c Release
+dotnet build ui/Chrix.Desktop/Chrix.Desktop.csproj -c Release
 dotnet run --project tests/live/codec/HotSnapshotCodec.Tests.csproj -c Release
+python -B tools/product-contracts.py
 ```
 
-Other focused inputs include the real SMP boot test, the quiescence suite, frozen `npm install` and agent command cases, and the eight-vCPU high-memory compiler workload. Use each runner's `--help` or README to supply the kernel, assets and workload it expects. [Native SMP](https://github.com/iron-water/Chrix/blob/main/tests/smp/native_smp_test.py) · [SMP and DMA quiescence](https://github.com/iron-water/Chrix/blob/main/tests/smp-quiesce/run.py) · [Large-memory compiler workload](https://github.com/iron-water/Chrix/blob/main/tests/software/cc1-memory.py) · [npm fixture](https://github.com/iron-water/Chrix/blob/main/tests/npm-install/README.md) · [Agent operations](https://github.com/iron-water/Chrix/blob/main/tests/agent-ops/README.md)
+`tools/product-contracts.py` validates all frozen contracts under `api/` and runs the zero-dependency fake server suite (`76` OpenRPC methods, `216` schemas, `1` notification, `21` provider lock definitions, `49` isolated Docker routes, `73` live vectors, `90` event vectors, `100/100` fake checks).
 
-## Local validation record
+## Assemble a bootable runtime
 
-The December 20, 2026 development record reports successful Release builds of the CLI and Worker, AOT and native-core coverage, 148 live codec cases, 49 SMP and quiescence checks, both real live-machine black-box cases, and FuFuCode adapter checks. Separate eight-vCPU workloads booted with 4 GiB and 8 GiB of guest RAM. The recorded 8 GiB checks include a run that wrote 5,120 MiB into guest RAM and a successful compiler workload. [Live tests](https://github.com/iron-water/Chrix/blob/main/tests/live/live_machine_test.py) · [Memory workload and acceptance checks](https://github.com/iron-water/Chrix/blob/main/tests/software/cc1-memory.py)
+1. Build guest kernel PE DLL(s) with `CHRIX_ISA=amd64` (or `arm64`) via [`tools/chrix-kernel.sh`](https://github.com/iron-water/Chrix/blob/main/tools/chrix-kernel.sh) in a Linux/WSL builder with the pinned Linux tree and Kbuild/LLVM.
+2. Prepare guest image assets and `manifest.json` via [`tools/chrix-ubuntu-amd64.py`](https://github.com/iron-water/Chrix/blob/main/tools/chrix-ubuntu-amd64.py), [`tools/chrix-amd64-alpine.py`](https://github.com/iron-water/Chrix/blob/main/tools/chrix-amd64-alpine.py), or [`tools/chrix-arm64-assets.py`](https://github.com/iron-water/Chrix/blob/main/tools/chrix-arm64-assets.py).
+3. Assemble using [`tools/chrix-build.ps1`](https://github.com/iron-water/Chrix/blob/main/tools/chrix-build.ps1) (add `-Arm64Kernel` for ARM64, `-WithNetwork` for the Go helper, `-RequireComplete` to enforce completeness):
 
-When comparing builds, record the runtime and image digests, guest architecture, CPU count, RAM, workload, cache state, host and exit status. Test cold startup, warmed execution and live recovery under their own conditions. The recorded 1536 MiB `npm install` candidate/control median ratio of `0.9527` compares local builds on that input. Formal G5 performance sign-off across the complete matrix remains open. [Comparison tool](https://github.com/iron-water/Chrix/blob/main/tools/chrix-compare.py) · [Open gates](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations#open-gates)
+```powershell
+.\tools\chrix-build.ps1 -Out '.work/runtime-amd64' `
+  -Kernel 'C:\chrix-inputs\x64\chrix-kernel.dll' `
+  -Assets 'C:\chrix-inputs\amd64\manifest.json' -RequireComplete
+```
 
-See [Performance](https://github.com/iron-water/Chrix/wiki/Performance) for the individual timing pairs and the distinction between private commit and working set.
+For self-contained offline bundles with inventory pinning and third-party notices, see [`tools/chrix-bundle.ps1`](https://github.com/iron-water/Chrix/blob/main/tools/chrix-bundle.ps1) and [`tests/public-build/inputs.md`](https://github.com/iron-water/Chrix/blob/main/tests/public-build/inputs.md).
+
+## Focused verification suites
+
+```powershell
+# Static safety-boundary scan + 2 main Release builds (uses local docs baseline)
+python -B -u tools/verify.py fast --build
+
+# Machine API v1 & SDK suites (fake by default; pass --pipe default for live chrixd)
+python -B -u tests/machine-v1/contract_test.py
+python -B -u tests/sdk/python_machine.py
+node tests/sdk/machine.mjs
+
+# Live recovery (amd64 and ARM64 4 GiB)
+python -B -u tests/live/live_machine_test.py --cli "$b/chrix.exe" --arch amd64
+python -B -u tests/live/live_machine_test.py --cli "$b/chrix.exe" --arch arm64 --cpus 2 --ram 4096
+python -B -u tests/live/busy_fork.py --cli "$b/chrix.exe" --cpus 4 --ram 512 --out .work/busy-4c-512.json
+
+# FuFuCode provider-v1 E2E & Windows Terminal ConPTY suite
+python -B -u tests/provider-v1/e2e/run.py --bundle $b --arch amd64
+python -B -u tests/linux-apps/f04_fui_launch_test.py --runtime $b --assets "$b/assets/amd64/manifest.json"
+
+# Single-vCPU whole-machine deterministic replay (with tamper negative checks)
+python -B -u tests/replay/real.py --bundle $b --assets "$b/assets/amd64/manifest.json" --out .work/replay-out --playbacks 5
+```
+
+## `rc14` / `rc14p` local validation record
+
+- **G1 Contracts**: 14 normalized JSON artifacts matched the frozen manifest; fake server `100/100` (`0` failed, `0` skipped); reduced/empty handshakes rejected event subscriptions with `-32003`.
+- **G2 · P0 (`chrixd` & SDKs)**: `87` real-daemon cases passed (`85` main + `2` conditional on 30 s stream TTL and isolated Docker). Python, Node.js, and `.NET` SDKs, CLI, MCP, persistent sessions, Worker cleanup, and Wasm subset handshake passed.
+- **G3 · P1 / P8 (Live)**: amd64 and ARM64 (2c / 4096 MiB) passed checkpoint, fork, restore, cancel, corruption rejection, cold rollback, writable 9P shares, root-identity replacement refusal, port republishing, and grant rebinding.
+- **G4 · P2 (FuFuCode)**: amd64 and ARM64 passed inside real `FumoHost` (branch, 140 files, bound/unbound routing, CPU lock refusal, unload fail-closed, 11 microkernel checks, 9 extra vectors, 12 consecutive cancels).
+- **G5 · P3 & G6 · P4 (Docker)**: Both modes passed unmodified Testcontainers Postgres/Redis + Ryuk, Compose DNS isolation, persistent restarts, engine live fork, BuildKit digest equivalence, and Postgres template reuse (`183.688 s` → `26.444 s` / `25.523 s`). Live Docker Desktop coexistence remains untested.
+- **G7 · P5 / P6 (UI, GUI, audio, VirGL)**: 9 Avalonia Headless pages + 33 real-service checks, tray/window smoke, Wayland (`foot`, GTK3, Firefox local page, XWayland `xterm`), PulseAudio/PipeWire WASAPI (`9,600` frames drained), and opt-in VirGL (`Mesa 26.0.8` 16×16 readback).
+- **G8 · P7 (Events, budgets, replay)**: `kernel.exec` + `kernel.connect` on real `curl`, CPU/instruction budget pause/resume, parking durations (`5.5 / 8 / 9.5 s` → `5,768 / 8,181 / 9,654 ms`). Replay passed 20/20 across 4 new recordings after 1 unexplained initial `rc14p` final RAM mismatch (root cause open).

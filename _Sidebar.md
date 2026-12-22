@@ -5,6 +5,9 @@
 - [Getting started](https://github.com/iron-water/Chrix/wiki/Getting-Started) · [快速开始](https://github.com/iron-water/Chrix/wiki/Getting-Started-zh-CN)
 - [CLI, SDKs and MCP](https://github.com/iron-water/Chrix/wiki/CLI-and-SDK) · [CLI、SDK 与 MCP](https://github.com/iron-water/Chrix/wiki/CLI-and-SDK-zh-CN)
 - [Live machines](https://github.com/iron-water/Chrix/wiki/Live-Machine) · [活机器](https://github.com/iron-water/Chrix/wiki/Live-Machine-zh-CN)
+- [Docker and containers](https://github.com/iron-water/Chrix/wiki/Docker-and-Containers) · [Docker 与容器](https://github.com/iron-water/Chrix/wiki/Docker-and-Containers-zh-CN)
+- [Desktop and Linux apps](https://github.com/iron-water/Chrix/wiki/Desktop-and-Linux-Apps) · [桌面与 Linux 应用](https://github.com/iron-water/Chrix/wiki/Desktop-and-Linux-Apps-zh-CN)
+- [Telemetry and replay](https://github.com/iron-water/Chrix/wiki/Telemetry-and-Replay) · [观测与回放](https://github.com/iron-water/Chrix/wiki/Telemetry-and-Replay-zh-CN)
 - [FuFuCode](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration) · [FuFuCode 接入](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration-zh-CN)
 
 **Engineering · 工程**

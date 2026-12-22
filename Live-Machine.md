@@ -1,14 +1,10 @@
 # Live Machine
 
-[简体中文](https://github.com/iron-water/Chrix/wiki/Live-Machine-zh-CN) · [Wiki home](https://github.com/iron-water/Chrix/wiki/Home) · [Repository](https://github.com/iron-water/Chrix/blob/main/README.md) · [Next · FuFuCode](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration)
+[简体中文](https://github.com/iron-water/Chrix/wiki/Live-Machine-zh-CN) · [Wiki home](https://github.com/iron-water/Chrix/wiki/Home) · [Repository](https://github.com/iron-water/Chrix/blob/main/README.md) · [Next · Docker and containers](https://github.com/iron-water/Chrix/wiki/Docker-and-Containers)
 
-W5 preserves Linux process state so a running amd64 environment can be checkpointed and resumed in a new Windows Worker. The source resumes after capture. A fork or restore starts a distinct guest instance with an independent writable overlay. Use the same Windows user, Chrix home and compatible amd64 runtime and assets for the checkpoint and its restore. [Live control implementation](https://github.com/iron-water/Chrix/blob/main/product/LiveCli.cs) · [Branch implementation](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Branching.cs#L1063-L1126)
+Chrix live mode preserves guest RAM, writable Linux kernel state (`KW_PARK`), and quiesced device state so a running environment can be checkpointed, forked, and restored in a fresh Windows Worker. With P1 and P8 (`rc14`/`rc14p`), live recovery supports **both amd64 and ARM64** (ARM64 verified at 2 vCPUs / 4096 MiB) and can include authorized 9P host shares, published ports, and non-secret host grant references. [Live checkpoint v1 contract](https://github.com/iron-water/Chrix/blob/main/api/live-v1/README.md) · [HotMachineStore](https://github.com/iron-water/Chrix/blob/main/product/HotMachineStore.cs)
 
-## Start and branch
-
-Use a `restricted --offline` amd64 environment with a fresh name. Live startup rejects host directory shares, port forwards, configured egress policy, guest-to-host commands, shared-memory grants and compute bridges. Save the desired RAM and CPU count when creating or configuring the environment. `live start ENV` runs in the foreground. Use a second terminal for lifecycle commands. `live start ENV --detach` starts the broker in the background and returns to PowerShell once the guest responds. [Live eligibility](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Workspace.cs#L111-L136) · [Foreground and detached startup](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/LiveCli.cs#L55-L112)
-
-**Cleanup in this example**. Each `live drop` deletes the named child and its changes. The parent environment and named checkpoint remain.
+## Start, checkpoint, fork, and restore
 
 ```powershell
 .\chrix.exe create wiki-live restricted --arch amd64 --offline --cpus 2 --ram 512
@@ -26,41 +22,55 @@ Use a `restricted --offline` amd64 environment with a fresh name. Live startup r
 .\chrix.exe live drop wiki-task-b
 ```
 
-Both `cat` commands should print `ready`. The marker resides in guest tmpfs, so its presence tests memory recovery. `checkpoint ENV LABEL` publishes an immutable named checkpoint while keeping the source running. `live fork ENV CHILD [NEW-LABEL]` captures the running source's current state and starts the child. The optional label names the new checkpoint for later reuse. If you omit the label, Chrix attempts to remove the temporary checkpoint after the fork. Use `live restore ENV LABEL CHILD` to start a child from an existing checkpoint, including when the source is stopped. `drop CHILD` stops and removes a live branch and its writable state. Keep the source environment and its named checkpoint for later restores. [Live branch methods](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Branching.cs#L1063-L1126) · [End-to-end test](https://github.com/iron-water/Chrix/blob/main/tests/live/live_machine_test.py)
+For ARM64, pass `--arch arm64` with matching ARM64 assets and kernel (`worker/chrix-kernel.dll`). Both `cat` commands output `ready` from guest tmpfs. `checkpoint` keeps the source running; `fork` captures the running source's current state into a new child (optional trailing label names the checkpoint for reuse); `restore` creates a child from a saved label even after the source stops; `live drop` stops and deletes a live child while leaving the parent and named checkpoints intact.
 
-`live status` reports fields including `running`, `processState`, `restored`, `backend` and, for a running guest, `workerPid`. Look for `processState: true` on the result of `fork` or `restore` and `restored: true` on the child's status to confirm that it resumed a checkpoint. `processState` in a running source's status also indicates that live state is available there. [Status fields](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/HotMachineStore.cs#L114-L124) · [Restore result](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/Branching.cs#L1113-L1117)
+`live status` reports `running`, `processState`, `restored`, `backend`, and `workerPid`. Confirm `processState: true` and `restored: true` on a resumed child.
+
+## Shares, published ports, and grants (P1)
+
+Under [`api/live-v1/checkpoint.schema.json`](https://github.com/iron-water/Chrix/blob/main/api/live-v1/checkpoint.schema.json) and Machine API v1 (`share.*`, `port.*`, `permissions.*`):
+
+- **9P shares (`shares[]`)**: Metadata stores the slot, mount tag, guest path, access ceiling (`ro`/`rw`), `grantRef`, `rootIdentity` (volume serial + 128-bit file ID), `msize`, active FIDs, and QID cache — never raw host paths. Restore re-verifies directory identity and ancestors against the broker's anchored root handle and rejects replaced roots or symlinks escaping the root. Host directories are **not** CoW-copied on fork. Active write FIDs become stale if tightened from `rw` to `ro`.
+- **Published ports (`ports[]`)**: Only concrete IPv4 TCP/UDP bindings (`hostAddress`, `hostPort`, `guestPort`) are recorded; wildcards are disallowed. `snapshot.fork` **never inherits host listeners** — publish new ports on the child via `port.publish`. `snapshot.restore` defaults to `onPortConflict: fail` (`-32005`) and only reassigns a port when the caller explicitly requests `allocate`.
+- **Host grants (`grants[]`)**: Only opaque immutable `grantRef` IDs are stored for `hostCommands`, `egress`, `sharedMemory`, and `compute` (never secrets, tokens, or vault entries). Effective child permissions are always the intersection of the checkpoint ceiling, current non-revoked source grants, current host policy/locks, and any caller tightening. Revoked grants cannot resurrect on restore.
+
+Metadata uses UTF-8 JSON (up to 16 MiB) sealed with Windows DPAPI bound to the current user; raw RAM, kernel, state, and disk banks are validated by exact size and SHA-256 against the matched runtime and architecture (`62` for amd64, `183` for arm64).
 
 ## Run and cancel a guest command
 
-`live exec` accepts a unique caller-supplied `--id` (1–64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit), an optional absolute guest `--cwd` (default `/`) and an absolute guest program followed by its literal arguments after `--`. Call `/bin/sh -c` explicitly when you want Linux shell interpretation. Stdout and stderr come back on separate streams, and a completed program returns its guest exit code. The deadline is 1–120 seconds with 120 seconds as the default. Use `--stdin` to pass up to 48 KiB, then close input to let the command begin. [Live command parser and transport](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/LiveCommand.cs#L19-L119)
-
-Start the source again and launch a long command in the first terminal. Issue the cancel command from a second terminal under the same Windows user while `sleep` is running.
-
 ```powershell
-.\chrix.exe live start wiki-live --detach
+# Terminal 1
 .\chrix.exe live exec wiki-live --id example-sleep -- /bin/sleep 60
-```
-
-```powershell
+# Terminal 2 (same Windows user, CHRIX_HOME, and runtime)
 .\chrix.exe live cancel wiki-live --id example-sleep
 ```
 
-The cancel channel is bound to the current user, environment instance and execution ID. The guest agent terminates the command's process group. The interrupted exec reports cancellation and exits `130`. A cancel request that cannot find or contact the active execution returns an error. Run `.\chrix.exe stop wiki-live` when finished. [Cancellation implementation](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/product/LiveCommand.cs#L94-L159)
+`--id` is 1–64 ASCII characters (`[A-Za-z0-9._-]`, starting with letter/digit), `--cwd` is an absolute guest path, `--timeout` is 1–120 seconds, and `--stdin` takes up to 48 KiB (for larger raw binary streams without limits, use `chrixd` `exec.run` / `fs.write`). Cancelling terminates the guest process group and reports exit `130`.
 
-## What resumes
+## Cold disk CoW branching and rollback
 
-| At the checkpoint | At restore |
+When a reboot is acceptable (or for rapid command-level agent trial/error), [`product/Branching.cs`](https://github.com/iron-water/Chrix/blob/main/product/Branching.cs) provides stopped-disk CoW cloning (ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` block-clone / NTFS sparse copy) with ext4 superblock + SHA-256 checks:
+
+```powershell
+.\chrix.exe branch checkpoint work clean
+.\chrix.exe branch checkpoints work
+.\chrix.exe branch fanout work 3 --prefix try- --from-snapshot clean --group exp1
+.\chrix.exe branch list work --group exp1
+.\chrix.exe branch promote try-1 --target work --backup-label before-promote --discard-siblings
+.\chrix.exe rollback work clean --keep-backup
+.\chrix.exe branch prune work --group exp1
+```
+
+Branches default to `restricted --offline` with no inherited host shares or forwards. `fanout` supports 1–16 parallel isolated branches with rollback on partial failure; `promote` acquires ordered dual leases and atomically replaces `overlay.ext4` while preserving the target environment's `instanceId` and grants.
+
+## What resumes and what resets
+
+| At checkpoint | On restore / fork |
 | --- | --- |
-| Guest RAM, vCPU boundary state and writable Linux kernel state at `KW_PARK` | The new Worker maps validated copy-on-write sections and resumes Linux tasks. Guest PIDs and RAM-backed data can survive. |
-| Quiesced device state, queue indexes and the writable disk bank | Devices are checked and rebound, and the child starts with its own writable disk. |
-| Root, initramfs, kernel and shim identities, CPU count, RAM size and digests | The broker checks a matching runtime and topology, bank lengths and SHA-256 digests, and the Windows-user-bound metadata seal. |
-| Guest network state | Established TCP streams reset on the child. Supported guest listening sockets can accept fresh connections. The child's boot ID and random state are renewed. |
-| Host resources | The new Worker creates its own Fibers, handles, IPC and process-local translation state. Old host grants are excluded. |
+| Guest RAM, vCPU state, writable kernel state at `KW_PARK` | New Worker maps COW sections and resumes Linux tasks and PIDs. |
+| Quiesced virtio queues and writable disk overlay | Devices rebind; child receives an independent writable overlay. |
+| 9P root identity, FIDs/QIDs, port tuples, `grantRef` IDs | Identity re-checked; ports reset on fork (rebound/checked on restore); grants intersected with current policy. |
+| Network streams and entropy | Established TCP streams reset; listening sockets remain usable; `boot_id` and RNG state rotate. |
+| Host Fibers, handles, JIT cache, vsock streams | Freshly created per Worker; active Wayland/audio/Docker vsock streams drop with transport-reset and reconnect under new leases/epochs. |
 
-The broker coordinates all vCPUs and active DMA before publication, writes the snapshot to a staged directory, and publishes all banks with a final rename. Invalid or incompatible state fails restore. Checkpoint banks can contain secrets from memory and disk. See [Security and Limitations](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations#checkpoint-data). [Checkpoint and restore code](https://github.com/iron-water/Chrix/blob/main/product/HotMachineStore.cs) · [Snapshot format](https://github.com/iron-water/Chrix/blob/main/native/g3/managed/HotState.cs)
-
-## Cold disk workflow and local evidence
-
-The ordinary `snapshot`/`restore` commands and `branch checkpoint`/`branch rollback` preserve the stopped guest's disk. Use those commands when a reboot is acceptable or for an ARM64 guest. Native amd64 live state and Wasm snapshots are backend-specific. Cross-machine migration and ARM64 live restore remain outside this baseline. [Cold branch implementation](https://github.com/iron-water/Chrix/blob/main/product/Branching.cs) · [Browser snapshot contract](https://github.com/iron-water/Chrix/blob/main/sdk/browser/README.md)
-
-Local runs exercised parent continuity, parent and child writes to the same path, tmpfs and running-task recovery, a second restore, cancellation, and rejection of a damaged checkpoint bank. In the busy two-vCPU, 512 MiB run, parent and child completed the calculation, the child renewed entropy, and the tested guest loopback listener accepted a new connection after the old TCP stream reset. Those are results for the tested image and host. [Lifecycle test](https://github.com/iron-water/Chrix/blob/main/tests/live/live_machine_test.py) · [Busy-fork test](https://github.com/iron-water/Chrix/blob/main/tests/live/busy_fork.py)
+Note: active cgroup v2 `EXE1` task admissions or configured task budgets currently conflict with live checkpoint capture so budgets cannot be bypassed via fork/restore. [Telemetry & Replay](https://github.com/iron-water/Chrix/wiki/Telemetry-and-Replay)

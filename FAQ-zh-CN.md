@@ -1,43 +1,43 @@
 # 常见问题
 
-[English](https://github.com/iron-water/Chrix/wiki/FAQ) · [中文首页](https://github.com/iron-water/Chrix/wiki/Home-zh-CN) · [仓库主页](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md)
+[English](https://github.com/iron-water/Chrix/wiki/FAQ) · [Wiki 首页](https://github.com/iron-water/Chrix/wiki/Home-zh-CN) · [仓库](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md)
 
-## 运行 Chrix 需要 WSL、Hyper-V 或驱动吗？
+## 运行 Chrix 需要 WSL、Hyper-V 或内核驱动吗？
 
-Windows x64 原生运行时以用户态应用运行，无需 WSL、Hyper-V、WHP 或 ring-0 驱动。准备内核和镜像时可以使用已有 Linux 或 WSL 构建环境。无虚拟化的干净 Windows 机器仍待正式验收。[快速开始](https://github.com/iron-water/Chrix/wiki/Getting-Started-zh-CN) · [当前门禁](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations-zh-CN#open-gates)
+不需要。Windows x64 原生运行包完全以用户态应用运行，不依赖 WSL、Hyper-V、WHP 或 ring-0 内核驱动。编译 Linux 内核与客体镜像可在 Linux/WSL 构建机上进行。禁用虚拟化的干净主机正式验收仍开放。
 
-## 谁处理 Linux 系统调用？
+## 谁拥有机器状态？谁处理 Linux 系统调用？
 
-Worker 内的适配版 Linux 内核实现 Linux 系统调用语义。客体执行引擎执行 Linux 用户程序，在系统调用、缺页或中断时与内核交接。Broker 负责宿主资源与访问策略。[Windows 原生架构](https://github.com/iron-water/Chrix/wiki/Architecture-zh-CN#the-windows-native-path)
+`chrixd` 通过 [Machine API v1](https://github.com/iron-water/Chrix/blob/main/api/machine-v1/README.md) 独占拥有机器登记与生命周期状态。每个 Worker 进程内的适配 Linux 内核处理真实 Linux 系统调用；执行引擎负责运行用户态代码并将系统调用、缺页与中断交给内核。
 
-## 克隆仓库后可以直接启动客体吗？
+## ARM64 现在支持热检查点、分叉和恢复吗？
 
-源码克隆包含代码、测试和构建脚本。使用固定的 .NET SDK 可以先编译 CLI 并查看 `--help`。启动客体还需要匹配的原生 Worker、内核和镜像资产。[组装运行包](https://github.com/iron-water/Chrix/wiki/Build-and-Test-zh-CN#assemble-a-bootable-development-runtime)
+支持。自 P1 与 P8（`7ee3e8d`）起，**amd64 与 ARM64** 均支持热检查点、分叉、恢复、可写 9P 共享、端口发布与授权重绑定。ARM64 已在本机通过 2 vCPU / 4096 MiB 实测（运行在 Windows x64 宿主上）。ARM64 不设性能对齐目标，暂不支持 Windows on Arm 宿主。
 
-## `amd64` 和 `ARM64` 指的是宿主还是客体？
+## 为什么会有 `chrix-engine` 和 `chrix` 两个 Docker 上下文？
 
-CLI 架构参数指定 Linux 客体 ABI。两条 Windows 原生客体路径在本基线都使用 x64 宿主构建。`--arch amd64` 选择主线，ARM64 客体使用独立内核、镜像和保留维护的托管执行引擎。Windows ARM64 原生宿主构建在本基线支持范围之外。[架构支持范围](https://github.com/iron-water/Chrix/wiki/Architecture-zh-CN#arm64-wasm-and-sdk-boundaries) · [Worker 目标平台](https://github.com/iron-water/Chrix/blob/568690ba1217f946214b376301e71c1443dc9cec/native/g3/managed/Chrix.Worker.csproj#L3-L10)
+两者对应不同状态所有者，互不共享状态、互不回退：`chrix-engine` 经 vsock `2:4045` 转发至客体真 `dockerd`；`chrix` 由宿主 `chrixd` 编排隔离的 `containerd`/EROFS/BuildKit/Compose DNS/Ryuk 容器，并支持预热模板秒开。两者都不会改写 Docker Desktop 默认的 `docker_engine` 管道。[Docker 与容器](https://github.com/iron-water/Chrix/wiki/Docker-and-Containers-zh-CN)
 
-## 实际验证过哪些 Linux 工作负载？
+## Chrix 可以跑 Linux 图形应用和声音吗？
 
-amd64 路径已运行 Ubuntu 26.04.1、glibc 2.43、固定版本 Alpine 工具、Linux x64 Node/npm 和编译工作负载。默认启动 Chrix init，配套 Ubuntu 镜像的 `systemd` PID 1 已通过显式的 `start --init systemd` 验证。ARM64 路径有配套资产的 Ubuntu、Alpine 和 Debian 实测。兼容范围以测过的内核、镜像、ABI 和负载为准。[软件测试矩阵](https://github.com/iron-water/Chrix/blob/main/tests/software/README.md) · [amd64 工作负载](https://github.com/iron-water/Chrix/blob/main/tests/software/native-ubuntu.py)
+amd64 在显式授权租约下可以。Wayland 与 XWayland 应用（`foot`、GTK3、Firefox 本地页、`xterm`）走 vsock `2:4044`（当前为受检分片像素复制 + 可选 UTF-8 剪贴板）。独立 `Chrix.Desktop` 中还支持经 vsock `2:4046` 将 PulseAudio/PipeWire-Pulse 桥接到 Windows WASAPI，并在 `2:4047` 提供显式授权的有限 VirGL。ARM64 客体 GUI 尚未测试。[桌面与 Linux 应用](https://github.com/iron-water/Chrix/wiki/Desktop-and-Linux-Apps-zh-CN)
 
-## 冷盘快照和 live checkpoint 有何区别？
+## 原来的 `integrations/FuFuCode/` 去哪了？
 
-冷盘快照在停机后保存可写磁盘，下次启动重新建立进程。Windows amd64 的 live 检查点同时保存内存与 Linux 进程状态，在新的 Worker 中恢复子环境。源环境完成捕获后继续运行。子环境重建宿主资源，已建立的 TCP 流重置。ARM64 使用冷盘流程。[冷盘流程与验证](https://github.com/iron-water/Chrix/wiki/Live-Machine-zh-CN#cold-disk-workflow-and-local-evidence)
+已在 `7ee3e8d` 移除，替换为位于 FuFuCode 宿主仓 `ext/chrix/` 的通用 [`provider-v1`](https://github.com/iron-water/Chrix/blob/main/api/provider-v1/README.md) 扩展：经 `Chrix.Sdk` 对接 `chrixd`，注册 21 个默认 `Free` 的锁键，并以 NTFS ProjFS/CloudFiles 投影工作区。[FuFuCode 接入](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration-zh-CN)
 
-## 可以把 live 检查点转到另一个账户、机器或后端吗？
+## 内核事件采集或整机回放默认开启吗？
 
-当前恢复范围为同一 Windows 用户下的原生 amd64 兼容运行包和同一源环境身份。Live 元数据与用户绑定，恢复时还会检查启动资产和机器拓扑。Wasm 快照有独立的身份和存储规则。跨后端可通过普通文件交换数据。[检查点数据](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations-zh-CN#checkpoint-data) · [便携 SDK](https://github.com/iron-water/Chrix/blob/main/sdk/js/README.md)
+都不默认开启。内核事件（`events-v1`）需显式启用且在入队前剥离路径、命令行、IP 与密钥。整机确定性回放（`replay.*`）是独立的单核离线后端（并非事件日志）。关于 `rc14p` 首次回放 RAM 差异的开放排查项，请见[观测与回放](https://github.com/iron-water/Chrix/wiki/Telemetry-and-Replay-zh-CN)。
 
-## 浏览器模式与 Windows Node SDK 各用哪条运行路径？
+## 如何避免把 API 密钥放进客体？
 
-Windows Node SDK 客户端连接 Windows 原生运行时。浏览器 SDK 与便携 Node 的 `PortableMachine` 在本地启动独立的 Wasm 后端，使用 ARM64 客体解释器。浏览器以来源和浏览器配置文件为范围在 OPFS 中持久化数据。[浏览器 SDK](https://github.com/iron-water/Chrix/blob/main/sdk/browser/README.md) · [Node 执行路径](https://github.com/iron-water/Chrix/blob/main/sdk/js/README.md)
+使用 `chrix secret set NAME`（DPAPI `SecretVault`）配合 `--egress-policy`（`SecretEgressProxy`），真实密钥只驻留 Broker 内存并在命中的 HTTPS 请求上动态注入。[CLI、SDK 与 MCP](https://github.com/iron-water/Chrix/wiki/CLI-and-SDK-zh-CN#盲凭据注入代理)
 
-## 开启 FuFuCode 集成后，哪些命令会进入客体？
+## 只克隆 Git 仓库能直接运行吗？
 
-当显式启用集成并且会话位于登记的 Chrix 托管视图时，`run_command` 才走客体。其他会话使用普通 FuFuCode 路径。在 Chrix 视图中，命令由 Linux shell 解释，工作目录必须映射到客体视图内。[工作区与命令行为](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration-zh-CN#workspace-and-command-behavior)
+配合 .NET 11 SDK 与 Python，可在克隆目录直接编译 CLI、Worker、`.NET` SDK 与 `Chrix.Desktop` 并运行 `tools/product-contracts.py`。要真正启动 Linux，还需配套编译好的 PE 内核 DLL 与客体镜像资产。[构建与测试](https://github.com/iron-water/Chrix/wiki/Build-and-Test-zh-CN)
 
-## 可以托管不可信负载或公开分发二进制包吗？
+## Chrix 使用什么许可证？
 
-当前版本支持本机可信开发。完整的 G5 性能签署、干净宿主验收、独立安全审查及分发复核仍在待办。构建本地开发包时，以仓库文件与相关组件所带的许可和声明为准。[未完成门禁](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations-zh-CN#open-gates) · [项目许可与发布说明](https://github.com/iron-water/Chrix/blob/main/README.zh-CN.md)
+根目录 [`LICENSE`](https://github.com/iron-water/Chrix/blob/main/LICENSE) 为自定义 `APACHE2.0NC-1.0`（第 10 条载有 Anthropic 排除条款）。组装运行包或使用客体镜像时，请核对逐文件 SPDX 标识、适用的 [`COPYING`](https://github.com/iron-water/Chrix/blob/main/COPYING) 及第三方声明。
